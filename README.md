@@ -550,20 +550,22 @@ A variable the deployment sets to another file is kept, and a `-Djavax.net.ssl.t
 
 Where `/etc/ssl/certs` or `/etc/ssl/certs/java` is writable, as with the `emptyDir` volumes older charts mount there, the entrypoint also copies the bundle to `/etc/ssl/certs/ca-certificates.crt` and the keystore to `/etc/ssl/certs/java/cacerts`, for programs that read these paths directly. Such volumes are not needed otherwise.
 
-Each problem that leaves a CA untrusted is logged as an `ERROR`, for example `Skipped /tmp/cert/broken.crt: no PEM certificate block (-----BEGIN CERTIFICATE-----) found`, and the container starts without that CA. The problems are:
+The entrypoint logs each of the following problems as an `ERROR`, for example `Skipped /tmp/cert/broken.crt: no PEM certificate block (-----BEGIN CERTIFICATE-----) found`, and starts anyway:
 
 - a file or directory under `/tmp/cert` or the service account directory that cannot be read;
 - a file that holds no certificate block, or holds a block that is not shaped as an X.509 certificate;
 - `/tmp` that is not writable, so the trust store cannot be written;
 - in the Java images, a certificate `keytool` rejects (the `ERROR` line carries the `keytool error:` text), and a keystore that cannot be built, for example without `/usr/bin/trust`;
-- a file under `/tmp/ca-trust` from an earlier start that cannot be removed;
+- a file under `/tmp/ca-trust` from an earlier start that cannot be removed, which keeps a CA removed from `/tmp/cert` trusted;
 - no CA bundle in the image.
+
+A failed copy to `/etc/ssl/certs/ca-certificates.crt` or `JAVA_CERTIFICATE_FILE_LOCATION` is logged as a `WARN` and is not one of these problems: the runtimes read the trust store under `/tmp/ca-trust`, and only programs that open those paths directly miss the certificates. The exception is a Java image where a volume hides the keystore of the image and neither keystore can be written: Java is then left with no keystore, and the entrypoint logs one `ERROR` for it that counts for `CA_LOAD_STRICT`.
 
 Set `CA_LOAD_STRICT=true` to stop the start on any of them instead: after the `ERROR` lines, the entrypoint logs `Stopping: CA_LOAD_STRICT=true and the ERROR lines above report <n> problem(s) loading the CA certificates. ...` and exits with code 1 before the application runs, so the Pod fails its start rather than serving without the CA.
 
 ### Testing Python and Node.js Images
 
-Use the `python-run` or `node-run` suite to check the runtime and package manager. The `tls` suite makes an HTTPS request with the image's own runtime (Go and curl in the core images, Java in the Java images). It checks rejection before CA import, then checks certificates mounted under `/tmp/cert` and in the Kubernetes service account directory: with a read-only filesystem and arbitrary UID, with only `/tmp` writable as in Kubernetes, with the `emptyDir` volumes of older charts, that the CAs of the image stay trusted, that a removed CA is not trusted after a restart, which variables point at the bundle, a read-only `/tmp` with a single CA and with a bundle larger than 64 KiB, and that every problem stops the start under `CA_LOAD_STRICT`. Each negative check accepts only a rejection for an unknown CA, so a host name mismatch fails it.
+Use the `python-run` or `node-run` suite to check the runtime and package manager. The `tls` suite makes an HTTPS request with the image's own runtime (Go and curl in the core images, Java in the Java images). It checks rejection before CA import, then checks certificates mounted under `/tmp/cert` and in the Kubernetes service account directory: with a read-only filesystem and arbitrary UID, with only `/tmp` writable as in Kubernetes, with the `emptyDir` volumes of older charts, that the CAs of the image stay trusted, that a removed CA is not trusted after a restart, which variables point at the bundle, a trust file left by another UID that cannot be removed, a keystore at `JAVA_CERTIFICATE_FILE_LOCATION` kept when it cannot be rewritten, a read-only `/tmp` with a single CA and with a bundle larger than 64 KiB, and that every problem stops the start under `CA_LOAD_STRICT`. Each negative check accepts only a rejection for an unknown CA, so a host name mismatch fails it, and the suite checks that each client reports that mismatch.
 
 ```sh
 ./tests/test-suite.sh qubership-python-base:3.14-ubi-local python-run

@@ -246,14 +246,13 @@ build_java_keystore() {
 }
 
 # Builds the trust store of this start under /tmp/ca-trust from the CA bundle of the image and the certificates in
-# /tmp/cert and the service account directory, and points the runtimes at it. Nothing outside /tmp has to be writable.
-# The store is rebuilt from scratch on every start, so a CA removed from /tmp/cert is no longer trusted after the
-# container restarts.
+# /tmp/cert and the service account directory. Nothing outside /tmp has to be writable. The store is rebuilt from
+# scratch on every start, so a CA removed from /tmp/cert is no longer trusted after the container restarts. Returns 0
+# when this start wrote the PEM bundle /tmp/ca-trust/ca-certificates.crt, which point_ca_variables then points the
+# variables at.
 #
-# Runtimes that read SSL_CERT_FILE, and every exported variable the image or the deployment points at the system
-# bundle, get the bundle through these variables. The Java images link JAVA_HOME/lib/security/jssecacerts to
-# /tmp/ca-trust/java-cacerts; the JVM reads jssecacerts in place of cacerts when the file exists, so the keystore needs
-# no JVM option.
+# The Java images link JAVA_HOME/lib/security/jssecacerts to /tmp/ca-trust/java-cacerts; the JVM reads jssecacerts in
+# place of cacerts when the file exists, so the keystore needs no JVM option.
 #
 # Deployments that still mount writable volumes at /etc/ssl/certs and /etc/ssl/certs/java get the same bundle and
 # keystore copied there, for programs that read these paths directly. The bundle of the image is kept in
@@ -268,8 +267,9 @@ load_certificates() {
     local image_bundle_copy=/etc/ssl/certs/.image-ca-certificates.crt
     local kube_cert_dir=/var/run/secrets/kubernetes.io/serviceaccount
     local cacerts_path=${JAVA_CERTIFICATE_FILE_LOCATION:-/etc/ssl/certs/java/cacerts}
-    local cert_dirs=() certs=() blocks=() bodies=() block_sources=() switched=() ca_problems=0 base="" cert rc var line
-    local keytool_bin="" java_keystore="" keytool_error=""
+    local cert_dirs=() certs=() blocks=() bodies=() block_sources=() ca_problems=0 base="" cert rc line
+    local bundle_written=false
+    local keytool_bin="" java_keystore="" keytool_error="" java_trusts_none=false
 
     log INFO "Load the CA certificates from /tmp/cert and ${kube_cert_dir}..."
 
@@ -317,18 +317,7 @@ load_certificates() {
     elif mkdir -p "$trust_dir" 2>/dev/null &&
         { [ -n "$base" ] && cat "$base"; printf '%s' "${blocks[@]}"; } | write_atomically "$bundle"; then
       log INFO "Trust store ${bundle}: the image bundle and ${#blocks[@]} certificate(s) from /tmp/cert and ${kube_cert_dir}"
-      # SSL_CERT_FILE covers OpenSSL, curl, Go, Python's ssl, and Node.js with NODE_USE_SYSTEM_CA. Any other exported
-      # variable that points at the system bundle, as REQUESTS_CA_BUNDLE, AWS_CA_BUNDLE, and PIP_CERT do in the Python
-      # images, is switched too; a value the deployment set to another file is kept.
-      while IFS= read -r var; do
-        [[ ${!var} == "$system_bundle" ]] && switched+=("$var")
-      done < <(compgen -e)
-      [ -n "${SSL_CERT_FILE:-}" ] || switched+=(SSL_CERT_FILE)
-      for var in "${switched[@]}"; do
-        export "$var=${bundle}"
-      done
-      [ ${#switched[@]} -eq 0 ] || log INFO "Pointed ${switched[*]} at ${bundle}"
-      [[ ${SSL_CERT_FILE} == "$bundle" ]] || log INFO "SSL_CERT_FILE is set to ${SSL_CERT_FILE}; left unchanged"
+      bundle_written=true
     else
       report_ca_problem "Cannot write the trust store to ${trust_dir} as UID $(id -u), so the certificates from /tmp/cert and ${kube_cert_dir} are not trusted; make /tmp writable (an emptyDir volume in Kubernetes)"
       remove_trust_file "$bundle" "a program configured with this path"
@@ -368,6 +357,7 @@ load_certificates() {
         report_ca_problem "Cannot build the Java keystore ${keystore} as UID $(id -u): ${keytool_error:-cannot write to ${trust_dir}}; Java uses ${cacerts_path}, without the certificates from /tmp/cert"
       else
         report_ca_problem "Cannot build the Java keystore ${keystore} as UID $(id -u): ${keytool_error:-cannot write to ${trust_dir}}; ${cacerts_path} is missing, so Java trusts no CA"
+        java_trusts_none=true
       fi
     fi
     # The JVM reads the keystore through jssecacerts whenever it exists, so one this start did not build must go
@@ -376,11 +366,17 @@ load_certificates() {
     # Programs that open JAVA_CERTIFICATE_FILE_LOCATION, or keytool -cacerts, see the same keystore where its directory
     # is writable, as with a volume mounted at /etc/ssl/certs/java
     if [ -n "$keytool_bin" ] && [[ -x /usr/bin/trust ]] && [[ -d $(dirname "${cacerts_path}") && -w $(dirname "${cacerts_path}") ]]; then
+      keytool_error=""
       if [ -n "$java_keystore" ]; then
         write_atomically "$cacerts_path" <"$java_keystore"
       else
         replace_file "$cacerts_path" extract_anchor_keystore "$keytool_bin"
-      fi || log WARN "Cannot update ${cacerts_path}; programs that read it directly do not see the CA certificates of this start"
+      fi && rc=0 || rc=$?
+      if [ "$rc" -ne 0 ] && [ -z "$java_keystore" ] && [ ! -s "$cacerts_path" ]; then
+        [ "$java_trusts_none" = true ] || report_ca_problem "Cannot write the Java keystore ${cacerts_path} as UID $(id -u): ${keytool_error:-trust extract failed}; no keystore is left, so Java trusts no CA"
+      elif [ "$rc" -ne 0 ]; then
+        log WARN "Cannot update ${cacerts_path}; programs that read it directly do not see the CA certificates of this start"
+      fi
     fi
 
     if [ "$ca_problems" -gt 0 ] && [[ ${CA_LOAD_STRICT,,} == true ]]; then
@@ -388,6 +384,29 @@ load_certificates() {
       exit 1
     fi
     log INFO "Done"
+    [ "$bundle_written" = true ]
+}
+
+# Points SSL_CERT_FILE, when it is empty, and every other exported variable whose value is the system bundle at the
+# trust store /tmp/ca-trust/ca-certificates.crt. SSL_CERT_FILE covers OpenSSL, curl, Go, Python's ssl, and Node.js with
+# NODE_USE_SYSTEM_CA; the other variables are those the image or the deployment points at the system bundle, such as
+# REQUESTS_CA_BUNDLE, AWS_CA_BUNDLE, and PIP_CERT in the Python images. A variable set to another file is kept.
+#
+# Runs outside load_certificates and walks the names in its positional parameters rather than in a variable: a
+# variable of a function on the call stack would hide an exported variable of the same name from the check and the
+# export.
+point_ca_variables() {
+  set -- $(compgen -e)
+  [ -n "${SSL_CERT_FILE:-}" ] || set -- "$@" SSL_CERT_FILE
+  while [ $# -gt 0 ]; do
+    if [[ ${!1} == /etc/ssl/certs/ca-certificates.crt || ( $1 == SSL_CERT_FILE && -z ${!1} ) ]]; then
+      export "$1=/tmp/ca-trust/ca-certificates.crt"
+      log INFO "Pointed $1 at /tmp/ca-trust/ca-certificates.crt"
+    fi
+    shift
+  done
+  [[ ${SSL_CERT_FILE} == /tmp/ca-trust/ca-certificates.crt ]] ||
+    log INFO "SSL_CERT_FILE is set to ${SSL_CERT_FILE}; left unchanged"
 }
 
 
@@ -461,7 +480,7 @@ fi
 log INFO "Run entrypoint.sh:"
 restore_volumes_data
 create_user
-load_certificates
+load_certificates && point_ca_variables
 
 # See full current list in http://man7.org/linux/man-pages/man7/signal.7.html
 export SIGNALS_TO_RETHROW="

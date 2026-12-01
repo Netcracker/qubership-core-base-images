@@ -241,11 +241,19 @@ fi
 echo "Point every variable the image or the deployment sets to the system bundle at the trust store, and keep the others"
 image_vars=$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$IMAGE" |
   sed -n 's|=/etc/ssl/certs/ca-certificates.crt$||p' | grep -v -x 'REQUESTS_CA_BUNDLE' || true)
-output=$(docker run --rm --network none "${k8s_args[@]}" --user 12345:12345 --mount "$ca_mount" \
-  -e GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt -e REQUESTS_CA_BUNDLE=/custom.pem "$IMAGE" env 2>&1) ||
+# bundle, cert, and line share their names with local variables of load_certificates, and var with the loop variable
+# that walked the exported variables in an earlier version
+deployment_vars=(GIT_SSL_CAINFO bundle cert line var)
+env_args=(-e REQUESTS_CA_BUNDLE=/custom.pem)
+for var in "${deployment_vars[@]}"; do
+  env_args+=(-e "$var=/etc/ssl/certs/ca-certificates.crt")
+done
+output=$(docker run --rm --network none "${k8s_args[@]}" --user 12345:12345 --mount "$ca_mount" "${env_args[@]}" \
+  "$IMAGE" env 2>&1) ||
   fail "$output"
-for var in SSL_CERT_FILE GIT_SSL_CAINFO $image_vars; do
-  expect_log "$var=/tmp/ca-trust/ca-certificates.crt"
+for var in SSL_CERT_FILE "${deployment_vars[@]}" $image_vars; do
+  grep -q -x -F "$var=/tmp/ca-trust/ca-certificates.crt" <<<"$output" ||
+    fail "$var does not point at /tmp/ca-trust/ca-certificates.crt:\n$output"
 done
 expect_log 'REQUESTS_CA_BUNDLE=/custom.pem'
 output=$(docker run --rm --network none "${k8s_args[@]}" --user 12345:12345 --mount "$ca_mount" \
@@ -263,6 +271,8 @@ if grep -q '\[ERROR\]' <<<"$output"; then
 fi
 
 echo "Fail the check for an untrusted CA when the server certificate fails for another reason: a host name it does not name"
+# What Go, curl, Java, Python, and Node.js print for a server certificate that does not name the host
+host_name_mismatch="certificate is valid for|no alternative certificate subject name matches|No subject alternative|Hostname mismatch|ERR_TLS_CERT_ALTNAME_INVALID"
 client_variants=(--)
 [[ $client_dir == client ]] && client_variants=(go curl)
 for variant in "${client_variants[@]}"; do
@@ -271,6 +281,9 @@ for variant in "${client_variants[@]}"; do
   if output=$(run_client --mount "$ca_mount" -e "URL=$MISMATCH_URL" -e EXPECT_UNTRUSTED=1 "${variant_args[@]}" 2>&1); then
     fail "${variant_args[*]} accepted a host name mismatch as the rejection of an untrusted CA:\n$output"
   fi
+  # The client must have reached the server and rejected it for the host name, not failed for another reason
+  grep -q -E "$host_name_mismatch" <<<"$output" ||
+    fail "${variant_args[*]} failed without reporting a host name mismatch:\n$output"
 done
 
 # The trust store cannot be written where /tmp is read-only. A bundle larger than the pipe buffer must not make the
@@ -278,7 +291,7 @@ done
 mapfile -t read_only_tmp_args < <(k8s_read_only_params --mount=type=volume,dst=/tmp,readonly)
 for subpath in kubernetes large; do
   mount="type=volume,src=$FIXTURES,volume-subpath=$subpath,dst=/var/run/secrets/kubernetes.io/serviceaccount,readonly"
-  echo "Report the CA from /tmp/cert that cannot be trusted when /tmp is read-only, with the $subpath bundle"
+  echo "Report the CA from the service account directory that cannot be trusted when /tmp is read-only, with the $subpath bundle"
   expect_start "${read_only_tmp_args[@]}" --user 12345:12345 --mount "$mount" "$IMAGE" sh -c 'echo started'
   expect_log 'Cannot write the trust store to /tmp/ca-trust as UID 12345'
   echo "Stop the start when /tmp is read-only with CA_LOAD_STRICT=true, with the $subpath bundle"
@@ -340,6 +353,50 @@ if [[ $client_dir == java-client ]]; then
   if grep -q -F 'Owner: CN=tls-test-ca' <<<"$output"; then
     fail "keytool -cacerts still lists the CA removed from /tmp/cert after a restart:\n$output"
   fi
+fi
+
+# A /tmp shared with a container of another UID keeps the files of that container's start, which this start cannot
+# remove: /tmp/ca-trust belongs to the first UID and only its owner can write to it
+tmp_volume=$(empty_dir)
+VOLUMES+=("$tmp_volume")
+mapfile -t shared_args < <(k8s_read_only_params "--mount=type=volume,src=$tmp_volume,dst=/tmp,volume-nocopy")
+expect_start "${shared_args[@]}" --user 12345:12345 --mount "$ca_mount" "$IMAGE" sh -c 'echo started'
+echo "Report a trust file that an earlier start of another UID left under /tmp/ca-trust and this start cannot remove"
+expect_start "${shared_args[@]}" --user 23456:23456 "$IMAGE" sh -c 'echo started'
+expect_log 'Cannot remove /tmp/ca-trust/ca-certificates.crt, left by an earlier start, as UID 23456'
+stale_files=1
+if [[ $client_dir == java-client ]]; then
+  expect_log 'Cannot remove /tmp/ca-trust/java-cacerts, left by an earlier start, as UID 23456'
+  stale_files=2
+fi
+echo "Stop the start on trust files it cannot remove with CA_LOAD_STRICT=true"
+expect_strict_stop "$stale_files" "${shared_args[@]}" --user 23456:23456 "$IMAGE" sh -c 'echo started'
+
+if [[ $client_dir == java-client ]]; then
+  java_volume=$(empty_dir)
+  VOLUMES+=("$java_volume")
+  mapfile -t java_dir_args < <(k8s_read_only_params --tmpfs=/tmp "$java_volume:/etc/ssl/certs/java")
+  expect_start "${java_dir_args[@]}" --user 12345:12345 --mount "$ca_mount" "$IMAGE" sh -c 'echo started'
+  echo "Keep the keystore at JAVA_CERTIFICATE_FILE_LOCATION when this start fails to rewrite it"
+  # keytool refuses a keystore password shorter than 6 characters, so both the keystore and its copy fail
+  output=$(docker run --rm --network none "${java_dir_args[@]}" --user 12345:12345 --mount "$ca_mount" \
+    -e CERTIFICATE_FILE_PASSWORD=abc "$IMAGE" keytool -list -v -keystore /etc/ssl/certs/java/cacerts \
+    -storepass changeit 2>&1) || fail "$output"
+  expect_log 'Cannot update /etc/ssl/certs/java/cacerts'
+  expect_log 'Owner: CN=tls-test-ca'
+
+  java_volume=$(empty_dir)
+  VOLUMES+=("$java_volume")
+  mapfile -t java_dir_args < <(k8s_read_only_params --tmpfs=/tmp "$java_volume:/etc/ssl/certs/java")
+  echo "Report a Java keystore at JAVA_CERTIFICATE_FILE_LOCATION that cannot be written when no other keystore exists"
+  expect_start "${java_dir_args[@]}" --user 12345:12345 -e CERTIFICATE_FILE_PASSWORD=abc "$IMAGE" sh -c 'echo started'
+  expect_log 'Cannot write the Java keystore /etc/ssl/certs/java/cacerts as UID 12345: keytool error:'
+  echo "Stop the start on a Java keystore that cannot be written with CA_LOAD_STRICT=true"
+  expect_strict_stop 1 "${java_dir_args[@]}" --user 12345:12345 -e CERTIFICATE_FILE_PASSWORD=abc "$IMAGE" sh -c 'echo started'
+  echo "Report a Java keystore that can be written neither under /tmp nor at JAVA_CERTIFICATE_FILE_LOCATION once, with a CA mounted"
+  expect_strict_stop 1 "${java_dir_args[@]}" --user 12345:12345 --mount "$ca_mount" -e CERTIFICATE_FILE_PASSWORD=abc "$IMAGE" \
+    sh -c 'echo started'
+  expect_log "/etc/ssl/certs/java/cacerts is missing, so Java trusts no CA"
 fi
 
 invalid_mount="type=volume,src=$FIXTURES,volume-subpath=invalid,dst=/tmp/cert,readonly"
