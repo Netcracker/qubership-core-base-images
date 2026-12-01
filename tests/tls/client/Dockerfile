@@ -8,5 +8,6 @@ RUN CGO_ENABLED=0 go build -o /tls-client .
 FROM ${IMAGE}
 
 COPY --from=builder /tls-client /app/tls-client
+COPY --chmod=755 check.sh /app/check.sh
 
-CMD ["/app/tls-client"]
+CMD ["/app/check.sh"]

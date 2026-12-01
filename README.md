@@ -116,7 +116,7 @@ FROM ghcr.io/netcracker/qubership-java-base-prof:25-ubi-latest
 
 The image runs as `appuser` (UID 10001, GID 0) in `/app`. Python and pip use the virtual environment at `/opt/venv`. The environment is writable by `appuser` and group 0, so application builds can install dependencies with the default user or an arbitrary UID in group 0.
 
-Mount corporate CA certificates under `/tmp/cert`. The inherited entrypoint imports them before the application starts. `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `AWS_CA_BUNDLE`, and `PIP_CERT` point the HTTP, S3, and pip clients to the resulting system CA bundle.
+Mount corporate CA certificates under `/tmp/cert`. The inherited entrypoint adds them to a CA bundle under `/tmp/ca-trust` before the application starts and points `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `AWS_CA_BUNDLE`, and `PIP_CERT` at it, so the HTTP, S3, and pip clients trust them. See [Adding Custom Certificates](#adding-custom-certificates).
 
 ```dockerfile
 FROM ghcr.io/netcracker/qubership-python-base:3.14-ubi-latest
@@ -152,7 +152,7 @@ COPY app.js .
 CMD ["node", "app.js"]
 ```
 
-The image runs as `appuser` (UID 10001, GID 0) in `/app`. Mount corporate CA certificates under `/tmp/cert` at runtime. The entrypoint adds them to the system trust store before Node.js starts, and `NODE_USE_SYSTEM_CA=1` enables that store for Node.js TLS clients.
+The image runs as `appuser` (UID 10001, GID 0) in `/app`. Mount corporate CA certificates under `/tmp/cert` at runtime. The entrypoint adds them to a CA bundle under `/tmp/ca-trust` before Node.js starts and points `SSL_CERT_FILE` at it; `NODE_USE_SYSTEM_CA=1` makes Node.js TLS clients read that file. See [Adding Custom Certificates](#adding-custom-certificates).
 
 Alpine provides English ICU locale data by default. For server-side formatting in other locales, install `icu-data-full` as root in the application image.
 
@@ -383,16 +383,16 @@ Note: `init_worker_by_lua*` runs in every worker process, so `worker_processes a
 ### Trust Store Layout
 
 RHEL keeps the system trust store under `/etc/pki`, but the image moves the writable directories to the
-Debian/Alpine paths and symlinks the RHEL ones onto them. Both flavours therefore need the same volumes and
-the same writable paths in read-only mode, while everything that has the RHEL locations compiled in
-(OpenSSL, curl, p11-kit) keeps working:
+Debian/Alpine paths and symlinks the RHEL ones onto them, so everything that has the RHEL locations compiled in
+(OpenSSL, curl, p11-kit) reads the same files as on Alpine:
 
-- `CERTIFICATE_FILE_LOCATION` is `/usr/local/share/ca-certificates`, a real directory;
-  `/etc/pki/ca-trust/source/anchors` is a symlink to it, so p11-kit picks the certificates up
+- `/usr/local/share/ca-certificates` is a real directory; `/etc/pki/ca-trust/source/anchors` is a symlink to
+  it, so p11-kit picks up the certificates a downstream image adds there at build time
 - `/etc/ssl/certs` is a real directory; `/etc/pki/tls/certs` is a symlink to it
-- `/etc/ssl/certs/ca-certificates.crt` is the CA bundle rebuilt on every start;
+- `/etc/ssl/certs/ca-certificates.crt` is the CA bundle of the image, which the entrypoint copies to
+  `/tmp/ca-trust` with the certificates from `/tmp/cert` (see [Adding Custom Certificates](#adding-custom-certificates));
   `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/pki/tls/cert.pem` and `/etc/ssl/cert.pem` are symlinks to it
-- `update-ca-certificates` is a wrapper around `trust extract --format=pem-bundle` (see
+- `update-ca-certificates`, for a downstream image that adds CAs at build time, is a wrapper around `trust extract --format=pem-bundle` (see
   [images/core-ubi/update-ca-certificates](images/core-ubi/update-ca-certificates)) instead of the RHEL
   native `update-ca-trust extract`, which would additionally require `/etc/pki/ca-trust/extracted` to be
   writable. The base CAs still come from `/usr/share/pki/ca-trust-source`, so nothing under `/etc/pki` is
@@ -482,13 +482,16 @@ The Java profiler images (Alpine Java 21, Alpine Java 25, UBI Java 21 and UBI Ja
 
 ### Certificate Management
 
-- **Certificate Location**: `/etc/ssl/certs/java/cacerts` (Java keystore)
+- **Certificate Location**: `/etc/ssl/certs/java/cacerts` (Java keystore of the image). When certificates are
+  added at start, the JVM reads `/tmp/ca-trust/java-cacerts` instead, through
+  `$JAVA_HOME/lib/security/jssecacerts`; see [Adding Custom Certificates](#adding-custom-certificates)
 - **Certificate Password**: Configurable via `CERTIFICATE_FILE_PASSWORD` environment variable
 - **Certificate Sources**: 
   - `/tmp/cert/` directory (`.crt`, `.cer`, or `.pem` files)
   - Kubernetes service account certificates from `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt`
 - **Available at build time**: the keystore is populated with the system CA anchors in the image itself, not
-  only by the entrypoint. The entrypoint refreshes it on container start, but it does not run during a
+  only by the entrypoint. The entrypoint rebuilds it on container start only where `/etc/ssl/certs/java` is writable
+  (otherwise the JVM reads `/tmp/ca-trust/java-cacerts` through `jssecacerts`), and it does not run during a
   `docker build`, so a `RUN` step of a downstream image that does TLS (Quarkus augmentation, Keycloak's
   `kc.sh build`) reads the keystore as the image ships it. An empty keystore fails such steps with
   `KeyStoreException: problem accessing trust store`
@@ -521,12 +524,7 @@ The entrypoint script performs the following operations:
 
 1. **Restores volume data**: Copies certificate data from `/app/volumes/certs/` to the appropriate certificate locations
 2. **Creates user if necessary**: Uses nss_wrapper to create the appuser entry if the user doesn't exist in `/etc/passwd`
-3. **Loads certificates to trust store**: 
-   - Scans `/tmp/cert/` directory for certificate files
-   - Automatically detects and loads Kubernetes service account certificates from `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt`
-   - For Java images: imports certificates into the Java keystore using `keytool`
-   - For base images: copies certificates and runs `update-ca-certificates`
-   - The output of `update-ca-certificates` and `keytool` is printed in the log format with the `DEBUG` level, so it is shown only when `IMAGE_LOG_LEVEL` (or `LOG_LEVEL`) is `DEBUG`
+3. **Builds the trust store under `/tmp/ca-trust`** from the CA bundle of the image and the certificates in `/tmp/cert/` and the Kubernetes service account directory, and points the runtimes at it; see [Adding Custom Certificates](#adding-custom-certificates). The output of `keytool` is printed in the log format with the `DEBUG` level, so it is shown only when `IMAGE_LOG_LEVEL` (or `LOG_LEVEL`) is `DEBUG`
 4. **Loads profiler bootstrap** (Java profiler images only): Sources `/app/diag/diag-bootstrap.sh` to make profiler functions available
 5. **Executes initialization scripts**: Runs all `.sh` scripts from `/app/init.d/` in alphabetical order (only in non-interactive mode)
 6. **Runs the main application**: Executes the provided command with proper signal handling and crash dump collection
@@ -535,17 +533,28 @@ The entrypoint script performs the following operations:
 
 Certificates can be added in two ways:
 
-1. **Manual placement**: Place your certificates (`.crt`, `.cer`, or `.pem` files) in `/tmp/cert/` directory. They will be automatically loaded into the trust store.
+1. **Manual placement**: Place your certificates (`.crt`, `.cer`, or `.pem` files with one or more `-----BEGIN CERTIFICATE-----` blocks) in the `/tmp/cert/` directory, for example by mounting a Secret there.
 
-2. **Kubernetes integration**: The image automatically detects and loads Kubernetes service account certificates from `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` if mounted.
+2. **Kubernetes integration**: The image loads the `.crt`, `.cer`, and `.pem` files of `/var/run/secrets/kubernetes.io/serviceaccount/`, such as `ca.crt`, when the directory is mounted.
 
-For Java images, certificates are imported into the Java keystore. The keystore password can be customized via the `CERTIFICATE_FILE_PASSWORD` environment variable (default: `changeit`).
+On every start, the entrypoint writes `/tmp/ca-trust/ca-certificates.crt`, the CA bundle of the image followed by these certificates, and points the runtimes at it. Only `/tmp` has to be writable, for any UID and GID the container runs as. The bundle is rebuilt from scratch, so a certificate removed from `/tmp/cert` is no longer trusted after the container restarts.
 
-**OpenShift / random UID support**: When running under a random UID (e.g., on OpenShift), `update-ca-certificates` may fail due to non-standard file permissions. In this case, the entrypoint automatically falls back to using `trust extract` to rebuild the Java keystore from the system trust anchors.
+| Runtime | How it reads the bundle |
+| --- | --- |
+| OpenSSL, curl, Go, Python `ssl` | `SSL_CERT_FILE`, which the entrypoint sets to `/tmp/ca-trust/ca-certificates.crt` |
+| Node.js | `SSL_CERT_FILE`, read because the Node.js images set `NODE_USE_SYSTEM_CA=1` |
+| Python `requests`, `boto3`, pip | `REQUESTS_CA_BUNDLE`, `AWS_CA_BUNDLE`, and `PIP_CERT`, switched to the bundle where the image sets them to `/etc/ssl/certs/ca-certificates.crt` |
+| Java | `/tmp/ca-trust/java-cacerts`, the system anchors plus these certificates. `$JAVA_HOME/lib/security/jssecacerts` links to it, and the JVM reads `jssecacerts` in place of `cacerts` when it exists, so no JVM option is set. The keystore password is `CERTIFICATE_FILE_PASSWORD` (default: `changeit`). Each certificate that the image bundle lacks adds about 0.3 s to the start, because `keytool` imports one at a time; certificates of a mounted bundle that the image already trusts are skipped |
+
+A variable the deployment sets to another file is kept, and a `-Djavax.net.ssl.trustStore` the application passes takes precedence over `jssecacerts`. When no certificate is found, the entrypoint writes nothing under `/tmp/ca-trust`, except the Java keystore where a volume hides the keystore of the image, and the runtimes use the trust store of the image.
+
+Where `/etc/ssl/certs` or `/etc/ssl/certs/java` is writable, as with the `emptyDir` volumes older charts mount there, the entrypoint also copies the bundle to `/etc/ssl/certs/ca-certificates.crt` and the keystore to `/etc/ssl/certs/java/cacerts`, for programs that read these paths directly. Such volumes are not needed otherwise.
+
+A file or directory under `/tmp/cert` that cannot be read, a file that holds no certificate block, or holds a block that is not shaped as an X.509 certificate is logged as an `ERROR`, for example `Skipped /tmp/cert/broken.crt: no PEM certificate block (-----BEGIN CERTIFICATE-----) found`, and the container starts without it. Set `CA_LOAD_STRICT=true` to stop the start instead: the entrypoint then exits with code 1 before the application runs, so the Pod fails its start rather than serving without the CA.
 
 ### Testing Python and Node.js Images
 
-Use the `python-run` or `node-run` suite to check the runtime and package manager. The `tls` suite makes an HTTPS request with the image's own runtime. It checks rejection before CA import, then checks certificates mounted under `/tmp/cert` and in the Kubernetes service account directory, including with a read-only filesystem and arbitrary UID.
+Use the `python-run` or `node-run` suite to check the runtime and package manager. The `tls` suite makes an HTTPS request with the image's own runtime (Go and curl in the core images, Java in the Java images). It checks rejection before CA import, then checks certificates mounted under `/tmp/cert` and in the Kubernetes service account directory: with a read-only filesystem and arbitrary UID, with only `/tmp` writable as in Kubernetes, with the `emptyDir` volumes of older charts, that a removed CA is not trusted after a restart, and `CA_LOAD_STRICT`.
 
 ```sh
 ./tests/test-suite.sh qubership-python-base:3.14-ubi-local python-run
@@ -607,16 +616,14 @@ Log output:
 ## Read-only mode support
 If you need to run a container in a read-only host environment, you must mount the required writable paths as --tmpfs volumes or as emptyDir volumes in Kubernetes.
 
-* `/tmp` - to persist temporary files
+* `/tmp` - to persist temporary files, and for the trust store built from `/tmp/cert` at start. The processes the entrypoint starts need no other path for certificates. A program that reads `/etc/ssl/certs/ca-certificates.crt` itself, such as an nginx `*_trusted_certificate` directive, and a command run with `kubectl exec` or an exec probe, which does not inherit `SSL_CERT_FILE`, need `/etc/ssl/certs` writable or a configuration that points at `/tmp/ca-trust/ca-certificates.crt`
 * `/etc/env` - to manage environment configurations
 * `/app/nss` - to manage NSS (Network Security Services) data
 * `/app/ncdiag` - to store diagnostic and troubleshooting data
-* `/etc/ssl/certs/java` - to handle Java SSL certificates (declared as a volume in profiler images), or `/etc/ssl/certs` for non-Java images
 * `/var/log` and `/var/cache/nginx/*` - for NGINX image (logs and cache directories)
 
-The list is the same for the Alpine and the UBI flavour: the UBI images symlink the RHEL trust store paths
-onto these locations, so no path under `/etc/pki` has to be writable. See
-[Trust Store Layout](#trust-store-layout) for the details.
+The list is the same for the Alpine and the UBI flavour, and no path under `/etc/pki` has to be writable. See
+[Adding Custom Certificates](#adding-custom-certificates) for the trust store under `/tmp`.
 
 
 ## Contributing

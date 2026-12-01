@@ -23,12 +23,12 @@ assert_log_format() {
 echo "Check log format with default settings"
 assert_log_format || exit 1
 
-# The output of the commands run by the entrypoint (update-ca-certificates, keytool) and the list of
-# init scripts must be in the log format too
+# The output of the commands run by the entrypoint (keytool in the Java images, which import the mounted
+# certificate) and the list of init scripts must be in the log format too
 echo "Check log format of the commands output at DEBUG level"
 assert_log_format \
   -e IMAGE_LOG_LEVEL=DEBUG \
   -e CERTIFICATE_FILE_PASSWORD=abc12345 \
-  -v "$SCRIPT_DIR/update-ca-certificates":/usr/local/bin/update-ca-certificates:ro \
+  -v "$SCRIPT_DIR/../certificates/certs/testcert.pem":/tmp/cert/testcert.pem:ro \
   -v "$SCRIPT_DIR/init.d":/app/init.d:ro \
   || exit 1

@@ -18,12 +18,8 @@ fail() {
 export -f fail
 
 
-# # List of MANDATORY empty folders that should be added for containers running in read-only mode
-#   /tmp
-#   /etc/env
-#   /app/ncdiag
-#   /app/nss
-#   /etc/ssl/certs/java
+# # Empty folders mounted for containers running in read-only mode: /tmp, /etc/env, /app/ncdiag and /app/nss,
+# # plus /etc/ssl/certs/java, which charts written for older images mount and which the entrypoint still fills in
 read_only_params() {
   local fs_mode=${1:-rw}
   [[ "${fs_mode}" == "ro" ]] && echo --read-only \
