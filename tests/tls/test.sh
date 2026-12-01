@@ -24,6 +24,8 @@ case "${IMAGE##*/}" in
   *) exit 0 ;;
 esac
 [[ -z $client_dir ]] || client=("$SERVER_NAME-client")
+# The same server under a host name that its certificate does not name
+MISMATCH_URL=${URL/"$SERVER_NAME"/"$SERVER_NAME-alias"}
 
 CERTS_DIR=$(mktemp -d)
 VOLUMES=()
@@ -74,6 +76,33 @@ cat "$CERTS_DIR/kubernetes-other/ca.crt" >>"$CERTS_DIR/invalid/truncated-and-val
 awk '/END/ { sub(/$/, "=", prev) } NR > 1 { print prev } { prev = $0 } END { print prev }' \
   "$CERTS_DIR/kubernetes-other/ca.crt" >"$CERTS_DIR/invalid/extra-padding.crt"
 chmod go+r "$CERTS_DIR/server/server.key"
+# A bundle larger than the pipe buffer, through which bash passes a here-string without a temporary file in /tmp: the
+# test CA followed by 130 other CAs
+mkdir "$CERTS_DIR/large"
+cp "$CERTS_DIR/kubernetes/ca.crt" "$CERTS_DIR/large/ca.crt"
+for i in $(seq 1 130); do
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj "/CN=tls-test-bulk-ca-$i" \
+    -keyout /dev/null 2>/dev/null >>"$CERTS_DIR/large/ca.crt"
+done
+[[ $(wc -c <"$CERTS_DIR/large/ca.crt") -gt 65536 ]] || fail "the large bundle is not larger than 64 KiB"
+# An X.509 version 1 CA, whose tbsCertificate starts with the serial number rather than the version
+mkdir "$CERTS_DIR/v1"
+if openssl req -help 2>&1 | grep -q -- -x509v1; then
+  # OpenSSL 3.2 and later add extensions, and with them version 3, unless -x509v1 is given
+  openssl req -x509 -x509v1 -newkey rsa:2048 -nodes -days 1 -subj "/CN=tls-test-v1-ca" \
+    -keyout "$CERTS_DIR/v1-ca.key" -out "$CERTS_DIR/v1/ca.crt"
+else
+  openssl req -new -newkey rsa:2048 -nodes -subj "/CN=tls-test-v1-ca" -keyout "$CERTS_DIR/v1-ca.key" -out "$CERTS_DIR/v1-ca.csr"
+  openssl x509 -req -days 1 -in "$CERTS_DIR/v1-ca.csr" -signkey "$CERTS_DIR/v1-ca.key" -out "$CERTS_DIR/v1/ca.crt"
+fi
+openssl x509 -noout -text -in "$CERTS_DIR/v1/ca.crt" | grep -q 'Version: 1 ' || fail "the v1 CA is not an X.509 v1 certificate"
+# A CA whose DER outline is right and whose notBefore time is not a time, which keytool rejects
+mkdir "$CERTS_DIR/keytool-rejects"
+openssl x509 -in "$CERTS_DIR/kubernetes-other/ca.crt" -outform DER -out "$CERTS_DIR/bad-time.der"
+time_offset=$(openssl asn1parse -inform DER -in "$CERTS_DIR/bad-time.der" | awk -F'[: =]+' '/UTCTIME/ { print $2 + $6; exit }')
+printf 'X' | dd of="$CERTS_DIR/bad-time.der" bs=1 seek="$time_offset" conv=notrunc 2>/dev/null
+{ echo "-----BEGIN CERTIFICATE-----"; openssl base64 <"$CERTS_DIR/bad-time.der"; echo "-----END CERTIFICATE-----"; } \
+  >"$CERTS_DIR/keytool-rejects/ca.crt"
 
 docker build --build-arg IMAGE="$IMAGE" -t "$SERVER_IMAGE" -f "$SCRIPT_DIR/server/Dockerfile" "$SCRIPT_DIR/server"
 if [[ -n $client_dir ]]; then
@@ -82,11 +111,12 @@ fi
 
 # Transfer fixtures to the daemon so the tests work with remote Docker contexts too.
 docker volume create "$FIXTURES" >/dev/null
-COPYFILE_DISABLE=1 tar -C "$CERTS_DIR" -cf - ca kubernetes kubernetes-other server invalid |
+COPYFILE_DISABLE=1 tar -C "$CERTS_DIR" -cf - ca kubernetes kubernetes-other server invalid large v1 keytool-rejects |
   docker run --rm -i --network none --user 0 --entrypoint tar \
     --mount "type=volume,src=$FIXTURES,dst=/fixtures" "$IMAGE" -xf - -C /fixtures
 docker network create --internal "$NETWORK" >/dev/null
-docker run -d --name "$SERVER_NAME" --network "$NETWORK" \
+# The alias is not in the subject alternative names of the server certificate
+docker run -d --name "$SERVER_NAME" --network "$NETWORK" --network-alias "$SERVER_NAME-alias" \
   --mount "type=volume,src=$FIXTURES,volume-subpath=server,dst=/certs,readonly" \
   -e TLS_CERT=/certs/server.crt -e TLS_KEY=/certs/server.key -e TLS_ADDR=:8443 "$SERVER_IMAGE"
 
@@ -96,6 +126,33 @@ wait_for_container "$SERVER_NAME" docker exec "$SERVER_NAME" \
 
 run_client() {
   docker run --rm --network "$NETWORK" -e "URL=$URL" "$@" "${client[@]}"
+}
+
+# Starts the image with CA_LOAD_STRICT=true and the docker run arguments $2..., which end with the image and a command
+# that prints "started". Fails unless the container exits with code 1 before the command runs and logs the line that
+# stops the start for $1 problem(s). Leaves the log in output.
+expect_strict_stop() {
+  local problems=$1 rc=0
+  shift
+  output=$(docker run --rm --network none -e CA_LOAD_STRICT=true "$@" 2>&1) || rc=$?
+  [[ $rc == 1 ]] || fail "expected exit code 1 with CA_LOAD_STRICT=true, got $rc:\n$output"
+  grep -q -F "Stopping: CA_LOAD_STRICT=true and the ERROR lines above report $problems problem(s)" <<<"$output" ||
+    fail "the log lacks the line that stops the start for $problems problem(s):\n$output"
+  if grep -q -x 'started' <<<"$output"; then
+    fail "the command ran with CA_LOAD_STRICT=true:\n$output"
+  fi
+}
+
+# Starts the image without CA_LOAD_STRICT, with the docker run arguments $@, which end with the image and a command
+# that prints "started". Fails unless the command runs. Leaves the log in output.
+expect_start() {
+  output=$(docker run --rm --network none "$@" 2>&1) || fail "the container failed:\n$output"
+  grep -q -x 'started' <<<"$output" || fail "the command did not run:\n$output"
+}
+
+# Fails unless the log in output contains the text $1
+expect_log() {
+  grep -q -F -- "$1" <<<"$output" || fail "the log lacks \"$1\":\n$output"
 }
 
 # Creates an empty volume that any UID can write to, like an emptyDir in Kubernetes, and prints its name. Unlike a
@@ -130,9 +187,11 @@ k8s_read_only_params() {
 
 # The emptyDir volumes that charts mount for the entrypoint of image versions that copy certificates out of /tmp
 legacy_dirs=(/etc/ssl/certs /usr/local/share/ca-certificates /app/nss)
+# Prints "<volume>:<path>" for a new empty volume at each path $@, or at each of legacy_dirs without arguments
 legacy_empty_dirs() {
-  local path
-  for path in "${legacy_dirs[@]}"; do
+  local path paths=("$@")
+  [ $# -gt 0 ] || paths=("${legacy_dirs[@]}")
+  for path in "${paths[@]}"; do
     echo "$(empty_dir):$path"
   done
 }
@@ -162,6 +221,70 @@ run_client "${k8s_args[@]}" --user 0:0 --mount "$ca_mount"
 echo "Trust the Kubernetes service account CA when only /tmp is writable, as UID and GID 12345"
 run_client "${k8s_args[@]}" --user 12345:12345 --mount "$kube_mount"
 
+echo "Keep trusting the CAs of the image in the CA bundle when a CA is mounted under /tmp/cert"
+# shellcheck disable=SC2016
+output=$(docker run --rm --network none "${k8s_args[@]}" --user 12345:12345 --mount "$ca_mount" "$IMAGE" \
+  sh -c 'echo "SSL_CERT_FILE=$SSL_CERT_FILE"; echo "certificates=$(grep -c -e "-----BEGIN CERTIFICATE-----" "$SSL_CERT_FILE")"' 2>&1) ||
+  fail "$output"
+expect_log 'SSL_CERT_FILE=/tmp/ca-trust/ca-certificates.crt'
+[[ $(sed -n 's/^certificates=//p' <<<"$output") -gt 100 ]] ||
+  fail "SSL_CERT_FILE holds 100 or fewer certificates, so it lacks the CA bundle of the image:\n$output"
+if [[ $client_dir == java-client ]]; then
+  echo "Keep trusting the CAs of the image in the JVM when a CA is mounted under /tmp/cert"
+  output=$(docker run --rm --network none "${k8s_args[@]}" --user 12345:12345 --mount "$ca_mount" "${client[@]}" \
+    java /app/TrustedIssuers.java 2>&1) || fail "$output"
+  expect_log 'CN=tls-test-ca'
+  [[ $(grep -v -c '^\[' <<<"$output") -gt 100 ]] ||
+    fail "the JVM trusts 100 or fewer CAs with a CA mounted, so it lacks the CAs of the image:\n$output"
+fi
+
+echo "Point every variable the image or the deployment sets to the system bundle at the trust store, and keep the others"
+image_vars=$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$IMAGE" |
+  sed -n 's|=/etc/ssl/certs/ca-certificates.crt$||p' | grep -v -x 'REQUESTS_CA_BUNDLE' || true)
+output=$(docker run --rm --network none "${k8s_args[@]}" --user 12345:12345 --mount "$ca_mount" \
+  -e GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt -e REQUESTS_CA_BUNDLE=/custom.pem "$IMAGE" env 2>&1) ||
+  fail "$output"
+for var in SSL_CERT_FILE GIT_SSL_CAINFO $image_vars; do
+  expect_log "$var=/tmp/ca-trust/ca-certificates.crt"
+done
+expect_log 'REQUESTS_CA_BUNDLE=/custom.pem'
+output=$(docker run --rm --network none "${k8s_args[@]}" --user 12345:12345 --mount "$ca_mount" \
+  -e SSL_CERT_FILE=/custom.pem "$IMAGE" env 2>&1) || fail "$output"
+expect_log 'SSL_CERT_FILE=/custom.pem'
+
+echo "Trust an X.509 version 1 CA mounted under /tmp/cert"
+# shellcheck disable=SC2016
+output=$(docker run --rm --network none "${k8s_args[@]}" --user 12345:12345 \
+  --mount "type=volume,src=$FIXTURES,volume-subpath=v1,dst=/tmp/cert,readonly" "$IMAGE" sh -c 'cat "$SSL_CERT_FILE"' 2>&1) ||
+  fail "$output"
+expect_log "$(sed -n 2p "$CERTS_DIR/v1/ca.crt")"
+if grep -q '\[ERROR\]' <<<"$output"; then
+  fail "the entrypoint reported an X.509 version 1 CA as an error:\n$output"
+fi
+
+echo "Fail the check for an untrusted CA when the server certificate fails for another reason: a host name it does not name"
+client_variants=(--)
+[[ $client_dir == client ]] && client_variants=(go curl)
+for variant in "${client_variants[@]}"; do
+  variant_args=()
+  [[ $variant == -- ]] || variant_args=(-e "TLS_CLIENTS=$variant")
+  if output=$(run_client --mount "$ca_mount" -e "URL=$MISMATCH_URL" -e EXPECT_UNTRUSTED=1 "${variant_args[@]}" 2>&1); then
+    fail "${variant_args[*]} accepted a host name mismatch as the rejection of an untrusted CA:\n$output"
+  fi
+done
+
+# The trust store cannot be written where /tmp is read-only. A bundle larger than the pipe buffer must not make the
+# entrypoint lose its certificates silently.
+mapfile -t read_only_tmp_args < <(k8s_read_only_params --mount=type=volume,dst=/tmp,readonly)
+for subpath in kubernetes large; do
+  mount="type=volume,src=$FIXTURES,volume-subpath=$subpath,dst=/var/run/secrets/kubernetes.io/serviceaccount,readonly"
+  echo "Report the CA from /tmp/cert that cannot be trusted when /tmp is read-only, with the $subpath bundle"
+  expect_start "${read_only_tmp_args[@]}" --user 12345:12345 --mount "$mount" "$IMAGE" sh -c 'echo started'
+  expect_log 'Cannot write the trust store to /tmp/ca-trust as UID 12345'
+  echo "Stop the start when /tmp is read-only with CA_LOAD_STRICT=true, with the $subpath bundle"
+  expect_strict_stop 1 "${read_only_tmp_args[@]}" --user 12345:12345 --mount "$mount" "$IMAGE" sh -c 'echo started'
+done
+
 mapfile -t mounts < <(legacy_empty_dirs)
 VOLUMES+=("${mounts[@]%%:*}")
 mapfile -t legacy_args < <(k8s_read_only_params --tmpfs=/tmp "${mounts[@]}")
@@ -176,6 +299,13 @@ echo "Keep the CA bundle of the image when an emptyDir volume hides /etc/ssl/cer
 docker run --rm --network none "${legacy_args[@]}" --user 12345:12345 "$IMAGE" \
   sh -c '[ "$(grep -c -e "-----BEGIN CERTIFICATE-----" /etc/ssl/certs/ca-certificates.crt)" -gt 100 ]' ||
   fail "/etc/ssl/certs/ca-certificates.crt lacks the CA bundle of the image under an emptyDir volume"
+if [[ $client_dir == java-client ]]; then
+  echo "Keep the CAs of the image in the JVM when an emptyDir volume hides the Java keystore of the image and no CA is added"
+  output=$(docker run --rm --network none "${legacy_args[@]}" --user 12345:12345 "${client[@]}" \
+    java /app/TrustedIssuers.java 2>&1) || fail "$output"
+  [[ $(grep -v -c '^\[' <<<"$output") -gt 100 ]] ||
+    fail "the JVM trusts 100 or fewer CAs when an emptyDir volume hides /etc/ssl/certs:\n$output"
+fi
 
 # A container restart keeps the emptyDir volumes of the Pod, so /tmp still holds the trust store of the previous start
 tmp_volume=$(empty_dir)
@@ -194,35 +324,45 @@ echo "Stop trusting a CA removed from /tmp/cert after a container restart, with 
 run_client "${restart_args[@]}" --user 12345:12345 --mount "$ca_mount"
 run_client "${restart_args[@]}" --user 12345:12345 -e EXPECT_UNTRUSTED=1
 
+if [[ $client_dir == java-client ]]; then
+  # Charts for the Java images mount /etc/ssl/certs/java, where keytool -cacerts and javax.net.ssl.trustStore read
+  tmp_volume=$(empty_dir)
+  VOLUMES+=("$tmp_volume")
+  mapfile -t mounts < <(legacy_empty_dirs /etc/ssl/certs/java /usr/local/share/ca-certificates /app/nss)
+  VOLUMES+=("${mounts[@]%%:*}")
+  mapfile -t restart_args < <(k8s_read_only_params "--mount=type=volume,src=$tmp_volume,dst=/tmp,volume-nocopy" "${mounts[@]}")
+  echo "Remove a CA removed from /tmp/cert from the keystore at JAVA_CERTIFICATE_FILE_LOCATION after a container restart"
+  output=$(docker run --rm --network none "${restart_args[@]}" --user 12345:12345 --mount "$ca_mount" "${client[@]}" \
+    keytool -list -v -cacerts -storepass changeit 2>&1) || fail "$output"
+  expect_log 'Owner: CN=tls-test-ca'
+  output=$(docker run --rm --network none "${restart_args[@]}" --user 12345:12345 "${client[@]}" \
+    keytool -list -v -cacerts -storepass changeit 2>&1) || fail "$output"
+  if grep -q -F 'Owner: CN=tls-test-ca' <<<"$output"; then
+    fail "keytool -cacerts still lists the CA removed from /tmp/cert after a restart:\n$output"
+  fi
+fi
+
 invalid_mount="type=volume,src=$FIXTURES,volume-subpath=invalid,dst=/tmp/cert,readonly"
 echo "Start and trust the valid CA when other files under /tmp/cert hold no loadable certificate"
 run_client "${k8s_args[@]}" --user 12345:12345 --mount "$invalid_mount"
 echo "Stop the start on files under /tmp/cert that hold no loadable certificate with CA_LOAD_STRICT=true"
-if output=$(docker run --rm --network none "${k8s_args[@]}" --user 12345:12345 --mount "$invalid_mount" \
-    -e CA_LOAD_STRICT=true "$IMAGE" sh -c 'echo started' 2>&1); then
-  fail "the container started with CA_LOAD_STRICT=true and invalid files under /tmp/cert:\n$output"
-fi
+expect_strict_stop 5 "${k8s_args[@]}" --user 12345:12345 --mount "$invalid_mount" "$IMAGE" sh -c 'echo started'
 for expected in 'broken.crt: no PEM certificate block' 'garbage.crt: its PEM certificate block is not an X.509' \
     'not-x509.crt: its PEM certificate block is not an X.509' \
     'truncated-and-valid.pem has a PEM certificate block that is not an X.509 certificate; loaded only its other blocks' \
-    'extra-padding.crt: its PEM certificate block is not an X.509' 'Stopping: 5 certificate file(s)'; do
-  grep -q -F "$expected" <<<"$output" || fail "the log lacks \"$expected\":\n$output"
+    'extra-padding.crt: its PEM certificate block is not an X.509'; do
+  expect_log "$expected"
 done
-grep -q 'started' <<<"$output" && fail "the command ran with CA_LOAD_STRICT=true:\n$output"
-echo "CA_LOAD_STRICT=true stopped the start as expected"
 
 echo "Report a file and a directory under /tmp/cert that the container user cannot read, and stop with CA_LOAD_STRICT=true"
-if output=$(docker run --rm --network none --read-only --tmpfs /tmp --user 12345:12345 -e CA_LOAD_STRICT=true \
-    --entrypoint bash "$IMAGE" -c \
-    'mkdir -p /tmp/cert/hidden && cp /etc/ssl/certs/ca-certificates.crt /tmp/cert/unreadable.crt &&
-     cp /etc/ssl/certs/ca-certificates.crt /tmp/cert/hidden/ca.crt &&
-     chmod 000 /tmp/cert/unreadable.crt /tmp/cert/hidden && exec /usr/bin/entrypoint.sh echo started' 2>&1); then
-  fail "the container started with CA_LOAD_STRICT=true and unreadable files under /tmp/cert:\n$output"
-fi
-for expected in 'Skipped /tmp/cert/unreadable.crt: cannot read the file as UID 12345' \
-    'Cannot list the certificates under /tmp/cert as UID 12345' 'Stopping: 2 certificate file(s)'; do
-  grep -q -F "$expected" <<<"$output" || fail "the log lacks \"$expected\":\n$output"
-done
+expect_strict_stop 2 --read-only --tmpfs /tmp --user 12345:12345 --entrypoint bash "$IMAGE" -c \
+  'mkdir -p /tmp/cert/hidden && cp /etc/ssl/certs/ca-certificates.crt /tmp/cert/unreadable.crt &&
+   cp /etc/ssl/certs/ca-certificates.crt /tmp/cert/hidden/ca.crt &&
+   chmod 000 /tmp/cert/unreadable.crt /tmp/cert/hidden && exec /usr/bin/entrypoint.sh echo started'
+expect_log 'Skipped /tmp/cert/unreadable.crt: cannot read the file as UID 12345'
+# BusyBox find prints the path bare, and GNU find puts it in quotes.
+expect_log 'Cannot list a certificate directory as UID 12345: find: '
+expect_log '/tmp/cert/hidden'
 
 if [[ $client_dir == java-client ]]; then
   echo "Import into the Java keystore only the certificates of a mounted bundle that the image bundle lacks"
@@ -232,4 +372,15 @@ if [[ $client_dir == java-client ]]; then
      exec /usr/bin/entrypoint.sh java /app/TlsClient.java' 2>&1) || fail "$output"
   grep -q -E 'imported 1 certificate\(s\); [0-9]{2,} more are in the p11-kit anchors already' <<<"$output" ||
     fail "the keystore build did not skip the certificates of the image bundle:\n$output"
+
+  keytool_rejects_mount="type=volume,src=$FIXTURES,volume-subpath=keytool-rejects,dst=/tmp/cert,readonly"
+  echo "Report the reason keytool gives for a certificate it rejects"
+  expect_start "${k8s_args[@]}" --user 12345:12345 --mount "$keytool_rejects_mount" "$IMAGE" sh -c 'echo started'
+  expect_log 'keytool cannot import a certificate from /tmp/cert/ca.crt; Java does not trust it: keytool error:'
+  echo "Stop the start on a certificate keytool rejects with CA_LOAD_STRICT=true"
+  expect_strict_stop 1 "${k8s_args[@]}" --user 12345:12345 --mount "$keytool_rejects_mount" "$IMAGE" sh -c 'echo started'
+  echo "Stop the start when the Java keystore cannot be built with CA_LOAD_STRICT=true"
+  expect_strict_stop 1 --tmpfs /tmp --user 0 --mount "$ca_mount" --entrypoint bash "$IMAGE" -c \
+    'rm /usr/bin/trust && exec /usr/bin/entrypoint.sh echo started'
+  expect_log 'Cannot build the Java keystore /tmp/ca-trust/java-cacerts: /usr/bin/trust (p11-kit-trust) is missing'
 fi

@@ -116,7 +116,7 @@ FROM ghcr.io/netcracker/qubership-java-base-prof:25-ubi-latest
 
 The image runs as `appuser` (UID 10001, GID 0) in `/app`. Python and pip use the virtual environment at `/opt/venv`. The environment is writable by `appuser` and group 0, so application builds can install dependencies with the default user or an arbitrary UID in group 0.
 
-Mount corporate CA certificates under `/tmp/cert`. The inherited entrypoint adds them to a CA bundle under `/tmp/ca-trust` before the application starts and points `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `AWS_CA_BUNDLE`, and `PIP_CERT` at it, so the HTTP, S3, and pip clients trust them. See [Adding Custom Certificates](#adding-custom-certificates).
+Mount corporate CA certificates under `/tmp/cert`. The inherited entrypoint adds them to a CA bundle under `/tmp/ca-trust` before the application starts and points `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `AWS_CA_BUNDLE`, `PIP_CERT`, and every other exported variable set to `/etc/ssl/certs/ca-certificates.crt` at it, so the HTTP, S3, and pip clients trust them. See [Adding Custom Certificates](#adding-custom-certificates).
 
 ```dockerfile
 FROM ghcr.io/netcracker/qubership-python-base:3.14-ubi-latest
@@ -543,18 +543,27 @@ On every start, the entrypoint writes `/tmp/ca-trust/ca-certificates.crt`, the C
 | --- | --- |
 | OpenSSL, curl, Go, Python `ssl` | `SSL_CERT_FILE`, which the entrypoint sets to `/tmp/ca-trust/ca-certificates.crt` |
 | Node.js | `SSL_CERT_FILE`, read because the Node.js images set `NODE_USE_SYSTEM_CA=1` |
-| Python `requests`, `boto3`, pip | `REQUESTS_CA_BUNDLE`, `AWS_CA_BUNDLE`, and `PIP_CERT`, switched to the bundle where the image sets them to `/etc/ssl/certs/ca-certificates.crt` |
+| Python `requests`, `boto3`, pip, and other programs configured with a variable | Every exported variable whose value is `/etc/ssl/certs/ca-certificates.crt`, such as `REQUESTS_CA_BUNDLE`, `AWS_CA_BUNDLE`, and `PIP_CERT` in the Python images, or `CURL_CA_BUNDLE` and `GIT_SSL_CAINFO` where the deployment sets them so, is switched to `/tmp/ca-trust/ca-certificates.crt` |
 | Java | `/tmp/ca-trust/java-cacerts`, the system anchors plus these certificates. `$JAVA_HOME/lib/security/jssecacerts` links to it, and the JVM reads `jssecacerts` in place of `cacerts` when it exists, so no JVM option is set. The keystore password is `CERTIFICATE_FILE_PASSWORD` (default: `changeit`). Each certificate that the image bundle lacks adds about 0.3 s to the start, because `keytool` imports one at a time; certificates of a mounted bundle that the image already trusts are skipped |
 
-A variable the deployment sets to another file is kept, and a `-Djavax.net.ssl.trustStore` the application passes takes precedence over `jssecacerts`. When no certificate is found, the entrypoint writes nothing under `/tmp/ca-trust`, except the Java keystore where a volume hides the keystore of the image, and the runtimes use the trust store of the image.
+A variable the deployment sets to another file is kept, and a `-Djavax.net.ssl.trustStore` the application passes takes precedence over `jssecacerts`. When no certificate is found, the entrypoint writes nothing under `/tmp/ca-trust`, except the Java keystore where a volume hides the keystore of the image, removes the files an earlier start wrote there, and the runtimes use the trust store of the image. A file under `/tmp/ca-trust` that the entrypoint cannot remove, for example because another UID owns the directory, is logged as an `ERROR` that names the file and the runtime that still reads it.
 
 Where `/etc/ssl/certs` or `/etc/ssl/certs/java` is writable, as with the `emptyDir` volumes older charts mount there, the entrypoint also copies the bundle to `/etc/ssl/certs/ca-certificates.crt` and the keystore to `/etc/ssl/certs/java/cacerts`, for programs that read these paths directly. Such volumes are not needed otherwise.
 
-A file or directory under `/tmp/cert` that cannot be read, a file that holds no certificate block, or holds a block that is not shaped as an X.509 certificate is logged as an `ERROR`, for example `Skipped /tmp/cert/broken.crt: no PEM certificate block (-----BEGIN CERTIFICATE-----) found`, and the container starts without it. Set `CA_LOAD_STRICT=true` to stop the start instead: the entrypoint then exits with code 1 before the application runs, so the Pod fails its start rather than serving without the CA.
+Each problem that leaves a CA untrusted is logged as an `ERROR`, for example `Skipped /tmp/cert/broken.crt: no PEM certificate block (-----BEGIN CERTIFICATE-----) found`, and the container starts without that CA. The problems are:
+
+- a file or directory under `/tmp/cert` or the service account directory that cannot be read;
+- a file that holds no certificate block, or holds a block that is not shaped as an X.509 certificate;
+- `/tmp` that is not writable, so the trust store cannot be written;
+- in the Java images, a certificate `keytool` rejects (the `ERROR` line carries the `keytool error:` text), and a keystore that cannot be built, for example without `/usr/bin/trust`;
+- a file under `/tmp/ca-trust` from an earlier start that cannot be removed;
+- no CA bundle in the image.
+
+Set `CA_LOAD_STRICT=true` to stop the start on any of them instead: after the `ERROR` lines, the entrypoint logs `Stopping: CA_LOAD_STRICT=true and the ERROR lines above report <n> problem(s) loading the CA certificates. ...` and exits with code 1 before the application runs, so the Pod fails its start rather than serving without the CA.
 
 ### Testing Python and Node.js Images
 
-Use the `python-run` or `node-run` suite to check the runtime and package manager. The `tls` suite makes an HTTPS request with the image's own runtime (Go and curl in the core images, Java in the Java images). It checks rejection before CA import, then checks certificates mounted under `/tmp/cert` and in the Kubernetes service account directory: with a read-only filesystem and arbitrary UID, with only `/tmp` writable as in Kubernetes, with the `emptyDir` volumes of older charts, that a removed CA is not trusted after a restart, and `CA_LOAD_STRICT`.
+Use the `python-run` or `node-run` suite to check the runtime and package manager. The `tls` suite makes an HTTPS request with the image's own runtime (Go and curl in the core images, Java in the Java images). It checks rejection before CA import, then checks certificates mounted under `/tmp/cert` and in the Kubernetes service account directory: with a read-only filesystem and arbitrary UID, with only `/tmp` writable as in Kubernetes, with the `emptyDir` volumes of older charts, that the CAs of the image stay trusted, that a removed CA is not trusted after a restart, which variables point at the bundle, a read-only `/tmp` with a single CA and with a bundle larger than 64 KiB, and that every problem stops the start under `CA_LOAD_STRICT`. Each negative check accepts only a rejection for an unknown CA, so a host name mismatch fails it.
 
 ```sh
 ./tests/test-suite.sh qubership-python-base:3.14-ubi-local python-run

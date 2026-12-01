@@ -50,7 +50,8 @@ log_output() {
 }
 
 # Prints "<offset of the content> <length of the content>" of the DER element that starts at byte offset $2 of the
-# hex string $1. Fails on a length form other than short or 1 to 3 length bytes, or past the end of the string.
+# hex string $1. Fails on a length form other than short or 1 to 3 length bytes, or when the tag or the length bytes
+# run past the end of the string. The caller checks that the content fits in the string.
 der_element() {
   local hex=$1 offset=$2 first count length=0 i
   (( (offset + 2) * 2 <= ${#hex} )) || return 1
@@ -87,11 +88,15 @@ is_x509_certificate() {
   [[ ${hex:(tbs+tbs_length)*2:2} == 30 ]]
 }
 
-# Prints the certificate blocks of the PEM file $1, with CR and surrounding blanks stripped. Returns 10 when the file
-# holds no certificate block, 11 when one of its blocks is not a certificate and the others are printed, and 12 when
-# no block of the file is a certificate.
+# Appends each certificate block of the PEM file $1 to three arrays: the block, with CR and surrounding blanks
+# stripped, to the array named $2, its base64 body on one line to the array named $3, and the file name to the array
+# named $4. The blocks are passed in arrays rather than printed, because text printed for the caller has to be split
+# into blocks again, and bash splits a here-string through a temporary file in /tmp, which may be read-only. Returns 10
+# when the file holds no certificate block, 11 when one of its blocks is not a certificate and the others are
+# appended, and 12 when no block of the file is a certificate.
 extract_pem_certificates() {
-  local line body="" in_block=0 found=0 bad=0
+  local file=$1 line body="" in_block=0 found=0 bad=0
+  local -n pem_out=$2 body_out=$3 source_out=$4
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line%$'\r'}
     line=${line#"${line%%[![:space:]]*}"}
@@ -103,7 +108,9 @@ extract_pem_certificates() {
     elif (( in_block )) && [ "$line" = "-----END CERTIFICATE-----" ]; then
       in_block=0
       if is_x509_certificate "$body"; then
-        printf -- '-----BEGIN CERTIFICATE-----\n%s-----END CERTIFICATE-----\n' "$body"
+        pem_out+=("-----BEGIN CERTIFICATE-----"$'\n'"${body}-----END CERTIFICATE-----"$'\n')
+        body_out+=("${body//$'\n'/}")
+        source_out+=("$file")
         found=$((found + 1))
       else
         bad=$((bad + 1))
@@ -111,21 +118,69 @@ extract_pem_certificates() {
     elif (( in_block )); then
       body+="$line"$'\n'
     fi
-  done <"$1"
+  done <"$file"
   (( in_block )) && bad=$((bad + 1))
   (( bad == 0 )) || return $(( found > 0 ? 11 : 12 ))
   (( found > 0 )) || return 10
 }
 
-# Writes a file through a temporary copy in the same directory, so a reader never sees it half written
-write_atomically() {
+# Logs an ERROR about a CA certificate that this start cannot load, or a trust store it cannot write, and counts it in
+# ca_problems, a local of load_certificates. load_certificates decides on CA_LOAD_STRICT once, from that count, so
+# every ERROR it logs goes through here.
+report_ca_problem() {
+  ca_problems=$((ca_problems + 1))
+  log ERROR "$*"
+}
+
+# Replaces the file $1 with a temporary file in the same directory that the command $2... writes, given its path as the
+# last argument, so that a reader never sees the file half written. When the command fails, the temporary file is
+# removed and the file $1 is left as it was.
+replace_file() {
   local target=$1 tmp
-  tmp=$(mktemp "${target}.XXXXXX") || return 1
-  if cat >"$tmp" && chmod a+r "$tmp" && mv -f "$tmp" "$target"; then
+  shift
+  tmp=$(mktemp "${target}.XXXXXX" 2>/dev/null) || return 1
+  if "$@" "$tmp" && chmod a+r "$tmp" && mv -f "$tmp" "$target"; then
     return 0
   fi
   rm -f "$tmp"
   return 1
+}
+
+# Copies the standard input to the file $1
+copy_stdin_to() {
+  cat >"$1"
+}
+
+# Writes the standard input to the file $1 through a temporary copy in the same directory
+write_atomically() {
+  replace_file "$1" copy_stdin_to
+}
+
+# Removes the file $1, written by an earlier start, and reports a problem when it is still there afterwards; $2 names
+# what reads the file while it exists
+remove_trust_file() {
+  local file=$1 reader=$2 output
+  output=$(rm -f "$file" 2>&1)
+  if [[ -e $file || -L $file ]]; then
+    report_ca_problem "Cannot remove ${file}, left by an earlier start, as UID $(id -u): ${output:-the file is still there}; ${reader} still reads it"
+  fi
+}
+
+# Runs the keytool command $@ and logs its output with the DEBUG level. Where it fails, sets keytool_error, which the
+# caller declares, to its "keytool error:" line, or to its last line when it printed none.
+run_keytool() {
+  local output rc
+  output=$("$@" 2>&1) && rc=0 || rc=$?
+  [ -z "$output" ] || printf '%s\n' "$output" | log_output DEBUG
+  if [ "$rc" -ne 0 ]; then
+    if [[ $output =~ (keytool error:[^$'\n']*) ]]; then
+      keytool_error=${BASH_REMATCH[1]}
+    else
+      keytool_error=${output##*$'\n'}
+      keytool_error=${keytool_error:-keytool exited with code ${rc}}
+    fi
+  fi
+  return "$rc"
 }
 
 # Sets the password of the keystore $1, made by `trust extract` with the password changeit, to
@@ -135,24 +190,34 @@ change_keystore_password() {
     [ "$pass" = "changeit" ] && return 0
     chmod u+rw "$keystore" || return 1
     log DEBUG "Change the password of ${keystore}"
-    "$keytool_bin" -v -storepasswd -keystore "$keystore" -storepass changeit -new "$pass" 2>&1 | log_output DEBUG
-    [ "${PIPESTATUS[0]}" -eq 0 ]
+    run_keytool "$keytool_bin" -v -storepasswd -keystore "$keystore" -storepass changeit -new "$pass"
 }
 
-# Builds the Java keystore $1 from the system trust anchors of p11-kit and the PEM blocks in the array named $3, whose
-# source files are in the array named $4, with the keytool $2. A block that the p11-kit anchors already hold is not
-# imported again, because each import starts a JVM: a bundle mounted under /tmp/cert, such as the output of
-# trust-manager, then costs one import per private CA rather than one per CA. The keystore is written under a
-# temporary name and renamed. Returns 0 when every block is in it, 2 when keytool rejected some blocks and the
-# keystore holds the rest, and 1 when no keystore was written.
+# Writes to the file $2 the Java keystore of the system trust anchors of p11-kit, with the keytool $1. trust extract
+# writes the file read-only, and the owner gets write access back for keytool.
+extract_anchor_keystore() {
+    trust extract --overwrite --format=java-cacerts --filter=ca-anchors --purpose server-auth "$2" &&
+      chmod u+w "$2" && change_keystore_password "$2" "$1"
+}
+
+# Writes to the file $5 a Java keystore of the system trust anchors of p11-kit and the certificates in the arrays
+# named $2 (PEM blocks), $3 (their base64 bodies), and $4 (their files), with the keytool $1. A certificate that the
+# anchors already hold is not imported again, because each import starts a JVM: a bundle mounted under /tmp/cert, such
+# as the one cert-manager's trust-manager writes, then costs one import per private CA rather than one per CA. A
+# certificate keytool rejects is reported and left out of the keystore. Fails when no keystore was written, with the
+# reason in keytool_error.
 build_java_keystore() {
-    local target=$1 keytool_bin=$2 tmp i failed=0 added=0 known_count=0 line body
-    local -n pem_blocks=$3 pem_sources=$4
+    local keytool_bin=$1 out=$5 i added=0 known_count=0 line body alias
+    local -n pem_blocks=$2 pem_bodies=$3 pem_sources=$4
     local -A known=()
-    tmp=$(mktemp "${target}.XXXXXX") || return 1
-    if ! trust extract --overwrite --format=java-cacerts --filter=ca-anchors --purpose server-auth "$tmp" ||
-        ! trust extract --overwrite --format=pem-bundle --filter=ca-anchors --purpose server-auth "${tmp}.pem"; then
-      rm -f "$tmp" "${tmp}.pem"
+    if ! extract_anchor_keystore "$keytool_bin" "$out"; then
+      keytool_error=${keytool_error:-trust extract failed}
+      return 1
+    fi
+    # The PEM copy of the anchors is the only scratch file, as p11-kit writes nowhere but a file
+    if ! trust extract --overwrite --format=pem-bundle --filter=ca-anchors --purpose server-auth "${out}.pem"; then
+      rm -f "${out}.pem"
+      keytool_error="trust extract --format=pem-bundle failed"
       return 1
     fi
     while IFS= read -r line; do
@@ -161,34 +226,23 @@ build_java_keystore() {
         "-----END CERTIFICATE-----") known[$body]=1 ;;
         *) body+=$line ;;
       esac
-    done <"${tmp}.pem"
-    rm -f "${tmp}.pem"
-    chmod u+w "$tmp"
+    done <"${out}.pem"
+    rm -f "${out}.pem"
     for i in "${!pem_blocks[@]}"; do
-      body=${pem_blocks[$i]#*$'\n'}
-      body=${body%-----END CERTIFICATE-----$'\n'}
-      body=${body//$'\n'/}
-      if [[ -n ${known[$body]:-} ]]; then
+      if [[ -n ${known[${pem_bodies[$i]}]:-} ]]; then
         known_count=$((known_count + 1))
         continue
       fi
-      printf '%s' "${pem_blocks[$i]}" >"${tmp}.pem"
-      "$keytool_bin" -importcert -noprompt -alias "$(printf 'ca-trust-%03d' "$i")" -file "${tmp}.pem" \
-        -keystore "$tmp" -storepass changeit 2>&1 | log_output DEBUG
-      if [ "${PIPESTATUS[0]}" -ne 0 ]; then
-        log ERROR "keytool cannot import a certificate from ${pem_sources[$i]}; Java does not trust it"
-        failed=$((failed + 1))
-      else
+      printf -v alias 'ca-trust-%03d' "$i"
+      # keytool reads the certificate from the standard input when no -file is given
+      if run_keytool "$keytool_bin" -importcert -noprompt -alias "$alias" -keystore "$out" \
+          -storepass "${CERTIFICATE_FILE_PASSWORD:-changeit}" < <(printf '%s' "${pem_blocks[$i]}"); then
         added=$((added + 1))
+      else
+        report_ca_problem "keytool cannot import a certificate from ${pem_sources[$i]}; Java does not trust it: ${keytool_error}"
       fi
     done
-    rm -f "${tmp}.pem"
-    log INFO "Java keystore ${target}: imported ${added} certificate(s); ${known_count} more are in the p11-kit anchors already"
-    if change_keystore_password "$tmp" "$keytool_bin" && chmod a+r,a-w "$tmp" && mv -f "$tmp" "$target"; then
-      return "$(( failed > 0 ? 2 : 0 ))"
-    fi
-    rm -f "$tmp"
-    return 1
+    log INFO "Java keystore: imported ${added} certificate(s); ${known_count} more are in the p11-kit anchors already"
 }
 
 # Builds the trust store of this start under /tmp/ca-trust from the CA bundle of the image and the certificates in
@@ -196,24 +250,28 @@ build_java_keystore() {
 # The store is rebuilt from scratch on every start, so a CA removed from /tmp/cert is no longer trusted after the
 # container restarts.
 #
-# Runtimes that read SSL_CERT_FILE and the related variables get the bundle through them. The Java images link
-# JAVA_HOME/lib/security/jssecacerts to /tmp/ca-trust/java-cacerts; the JVM reads jssecacerts in place of cacerts when
-# the file exists, so the keystore needs no JVM option.
+# Runtimes that read SSL_CERT_FILE, and every exported variable the image or the deployment points at the system
+# bundle, get the bundle through these variables. The Java images link JAVA_HOME/lib/security/jssecacerts to
+# /tmp/ca-trust/java-cacerts; the JVM reads jssecacerts in place of cacerts when the file exists, so the keystore needs
+# no JVM option.
 #
 # Deployments that still mount writable volumes at /etc/ssl/certs and /etc/ssl/certs/java get the same bundle and
 # keystore copied there, for programs that read these paths directly. The bundle of the image is kept in
 # /etc/ssl/certs/.image-ca-certificates.crt, so a restart that reuses the volume starts from the image bundle again.
+#
+# Each problem is logged as an ERROR and counted by report_ca_problem. With CA_LOAD_STRICT=true, any problem stops the
+# start at the end of this function, before the command runs.
 load_certificates() {
     local trust_dir=/tmp/ca-trust
+    local bundle=/tmp/ca-trust/ca-certificates.crt keystore=/tmp/ca-trust/java-cacerts
     local system_bundle=/etc/ssl/certs/ca-certificates.crt
     local image_bundle_copy=/etc/ssl/certs/.image-ca-certificates.crt
     local kube_cert_dir=/var/run/secrets/kubernetes.io/serviceaccount
     local cacerts_path=${JAVA_CERTIFICATE_FILE_LOCATION:-/etc/ssl/certs/java/cacerts}
-    local strict=false cert_dirs=() certs=() blocks=() block_sources=() extra="" failed=0 base="" cert pem rc var line
-    local block keytool_bin="" java_keystore=""
+    local cert_dirs=() certs=() blocks=() bodies=() block_sources=() switched=() ca_problems=0 base="" cert rc var line
+    local keytool_bin="" java_keystore="" keytool_error=""
 
-    [[ ${CA_LOAD_STRICT,,} == true ]] && strict=true
-    log INFO "Load certificates to image trust store..."
+    log INFO "Load the CA certificates from /tmp/cert and ${kube_cert_dir}..."
 
     [ -d /tmp/cert ] && cert_dirs+=(/tmp/cert)
     [ -d "$kube_cert_dir" ] && cert_dirs+=("$kube_cert_dir")
@@ -224,90 +282,71 @@ load_certificates() {
         if [[ $line == /* ]]; then
           certs+=("$line")
         else
-          failed=$((failed + 1))
-          log ERROR "Cannot list the certificates under ${cert_dirs[*]} as UID $(id -u): ${line}"
+          report_ca_problem "Cannot list a certificate directory as UID $(id -u): ${line}"
         fi
       done < <(find "${cert_dirs[@]}" -type f \( -name '*.crt' -o -name '*.cer' -o -name '*.pem' \) 2>&1 | sort)
     fi
     for cert in "${certs[@]}"; do
       log DEBUG "Read certificates file: ${cert}"
       if [ ! -r "$cert" ]; then
-        failed=$((failed + 1))
-        log ERROR "Skipped ${cert}: cannot read the file as UID $(id -u)"
+        report_ca_problem "Skipped ${cert}: cannot read the file as UID $(id -u)"
         continue
       fi
-      pem=$(extract_pem_certificates "$cert") && rc=0 || rc=$?
+      extract_pem_certificates "$cert" blocks bodies block_sources && rc=0 || rc=$?
       case $rc in
         0) ;;
-        10) failed=$((failed + 1)); log ERROR "Skipped ${cert}: no PEM certificate block (-----BEGIN CERTIFICATE-----) found" ;;
-        11) failed=$((failed + 1)); log ERROR "${cert} has a PEM certificate block that is not an X.509 certificate; loaded only its other blocks" ;;
-        12) failed=$((failed + 1)); log ERROR "Skipped ${cert}: its PEM certificate block is not an X.509 certificate" ;;
-        *) failed=$((failed + 1)); log ERROR "Skipped ${cert}: cannot read the file" ;;
+        10) report_ca_problem "Skipped ${cert}: no PEM certificate block (-----BEGIN CERTIFICATE-----) found" ;;
+        11) report_ca_problem "${cert} has a PEM certificate block that is not an X.509 certificate; loaded only its other blocks" ;;
+        12) report_ca_problem "Skipped ${cert}: its PEM certificate block is not an X.509 certificate" ;;
+        *) report_ca_problem "Skipped ${cert}: cannot read the file" ;;
       esac
-      block=""
-      while IFS= read -r line; do
-        block+="${line}"$'\n'
-        if [ "$line" = "-----END CERTIFICATE-----" ]; then
-          blocks+=("$block")
-          block_sources+=("$cert")
-          extra+="$block"
-          block=""
-        fi
-      done <<<"$pem"
     done
-
-    if [ "$failed" -gt 0 ] && [ "$strict" = true ]; then
-      log ERROR "Stopping: ${failed} certificate file(s) listed above could not be loaded and CA_LOAD_STRICT=true. Fix or remove these files, or unset CA_LOAD_STRICT to start without them"
-      exit 1
-    fi
 
     # The bundle of the image: the copy saved before an earlier start overwrote it, the file itself, or, when a volume
     # mounted at /etc/ssl/certs hides it, the copy the image keeps under /app/volumes
     for cert in "$image_bundle_copy" "$system_bundle" /app/volumes/certs/ca-certificates.crt; do
       if [ -s "$cert" ]; then base=$cert; break; fi
     done
-    [ -n "$base" ] || log ERROR "No CA bundle found in the image at ${system_bundle}; only the certificates from /tmp/cert are trusted"
+    [ -n "$base" ] || report_ca_problem "No CA bundle found in the image at ${system_bundle}; only the certificates from /tmp/cert are trusted"
 
     # A /tmp that survived a restart holds the files of the earlier start. Each is replaced by rename, so a reader never
     # sees a missing or partial file, and removed where this start does not write it.
-    if [ -z "$extra" ]; then
-      rm -f "${trust_dir}/ca-certificates.crt"
+    if [ ${#blocks[@]} -eq 0 ]; then
+      remove_trust_file "$bundle" "a program configured with this path"
       log INFO "No CA certificates found in /tmp/cert or ${kube_cert_dir}; using the trust store of the image"
-    elif ! mkdir -p "$trust_dir" || ! { [ -n "$base" ] && cat "$base"; printf '%s' "$extra"; } | write_atomically "${trust_dir}/ca-certificates.crt"; then
-      if [ "$strict" = true ]; then
-        log ERROR "Stopping: cannot write the trust store to ${trust_dir} and CA_LOAD_STRICT=true; make /tmp writable (an emptyDir volume in Kubernetes)"
-        exit 1
-      fi
-      log ERROR "Cannot write the trust store to ${trust_dir}; make /tmp writable (an emptyDir volume in Kubernetes). Continuing with the trust store of the image"
-      rm -f "${trust_dir}/ca-certificates.crt"
-      extra=""
-      blocks=()
-    else
-      log INFO "Trust store ${trust_dir}/ca-certificates.crt: the image bundle and ${#blocks[@]} certificate(s) from /tmp/cert and ${kube_cert_dir}"
-      # SSL_CERT_FILE covers OpenSSL, curl, Go, Python's ssl, and Node.js with NODE_USE_SYSTEM_CA. The other variables
-      # are switched only where the image points them at the system bundle, as the Python images do; a value the
-      # deployment set to another file is kept.
-      for var in SSL_CERT_FILE REQUESTS_CA_BUNDLE AWS_CA_BUNDLE PIP_CERT CURL_CA_BUNDLE; do
-        if [[ ${!var} == "$system_bundle" || ( $var == SSL_CERT_FILE && -z ${!var} ) ]]; then
-          export "$var=${trust_dir}/ca-certificates.crt"
-        elif [ -n "${!var}" ]; then
-          log INFO "${var} is set to ${!var}; left unchanged"
-        fi
+    elif mkdir -p "$trust_dir" 2>/dev/null &&
+        { [ -n "$base" ] && cat "$base"; printf '%s' "${blocks[@]}"; } | write_atomically "$bundle"; then
+      log INFO "Trust store ${bundle}: the image bundle and ${#blocks[@]} certificate(s) from /tmp/cert and ${kube_cert_dir}"
+      # SSL_CERT_FILE covers OpenSSL, curl, Go, Python's ssl, and Node.js with NODE_USE_SYSTEM_CA. Any other exported
+      # variable that points at the system bundle, as REQUESTS_CA_BUNDLE, AWS_CA_BUNDLE, and PIP_CERT do in the Python
+      # images, is switched too; a value the deployment set to another file is kept.
+      while IFS= read -r var; do
+        [[ ${!var} == "$system_bundle" ]] && switched+=("$var")
+      done < <(compgen -e)
+      [ -n "${SSL_CERT_FILE:-}" ] || switched+=(SSL_CERT_FILE)
+      for var in "${switched[@]}"; do
+        export "$var=${bundle}"
       done
+      [ ${#switched[@]} -eq 0 ] || log INFO "Pointed ${switched[*]} at ${bundle}"
+      [[ ${SSL_CERT_FILE} == "$bundle" ]] || log INFO "SSL_CERT_FILE is set to ${SSL_CERT_FILE}; left unchanged"
+    else
+      report_ca_problem "Cannot write the trust store to ${trust_dir} as UID $(id -u), so the certificates from /tmp/cert and ${kube_cert_dir} are not trusted; make /tmp writable (an emptyDir volume in Kubernetes)"
+      remove_trust_file "$bundle" "a program configured with this path"
+      blocks=() bodies=() block_sources=()
     fi
 
     # Programs that read /etc/ssl/certs/ca-certificates.crt directly still see the bundle of this start where the path
     # is writable
-    if [ -n "$base" ] && [ -w "$(dirname "$system_bundle")" ] && { [ -n "$extra" ] || [ "$base" != "$system_bundle" ]; }; then
-      if [ -n "$extra" ] && [ "$base" != "$image_bundle_copy" ]; then
-        cp "$base" "$image_bundle_copy" ||
+    if [ -n "$base" ] && [ -w "$(dirname "$system_bundle")" ] && { [ ${#blocks[@]} -gt 0 ] || [ "$base" != "$system_bundle" ]; }; then
+      if [ ${#blocks[@]} -gt 0 ] && [ "$base" != "$image_bundle_copy" ]; then
+        write_atomically "$image_bundle_copy" <"$base" ||
           log WARN "Cannot save ${system_bundle} to ${image_bundle_copy}; after a restart that reuses the volume, removed CAs stay trusted in ${system_bundle}"
       fi
-      if [ -n "$extra" ]; then
-        write_atomically "$system_bundle" <"${trust_dir}/ca-certificates.crt"
+      if [ ${#blocks[@]} -gt 0 ]; then
+        write_atomically "$system_bundle" <"$bundle"
       else
         write_atomically "$system_bundle" <"$base"
-      fi || log WARN "Cannot update ${system_bundle}; programs that read it directly do not trust the certificates from /tmp/cert"
+      fi || log WARN "Cannot update ${system_bundle}; programs that read it directly do not see the CA certificates of this start"
     fi
 
     # Java: the keystore is built when certificates were added, and when a volume mounted at /etc/ssl/certs hides the
@@ -319,28 +358,20 @@ load_certificates() {
     else
       keytool_bin=$(command -v keytool) || keytool_bin=""
     fi
-    if [ -n "$keytool_bin" ] && { [ -n "$extra" ] || { [ ! -s "$cacerts_path" ] && [ ! -w "$(dirname "$cacerts_path")" ]; }; }; then
+    if [ -n "$keytool_bin" ] && { [ ${#blocks[@]} -gt 0 ] || { [ ! -s "$cacerts_path" ] && [ ! -w "$(dirname "$cacerts_path")" ]; }; }; then
       if [[ ! -x /usr/bin/trust ]]; then
-        log ERROR "Cannot build the Java keystore ${trust_dir}/java-cacerts: /usr/bin/trust (p11-kit-trust) is missing"
-        [ "$strict" = true ] && exit 1
-      elif mkdir -p "$trust_dir" && build_java_keystore "${trust_dir}/java-cacerts" "$keytool_bin" blocks block_sources; then
-        java_keystore=${trust_dir}/java-cacerts
+        report_ca_problem "Cannot build the Java keystore ${keystore}: /usr/bin/trust (p11-kit-trust) is missing"
+      elif keytool_error="" && mkdir -p "$trust_dir" 2>/dev/null &&
+          replace_file "$keystore" build_java_keystore "$keytool_bin" blocks bodies block_sources; then
+        java_keystore=$keystore
+      elif [ -s "$cacerts_path" ]; then
+        report_ca_problem "Cannot build the Java keystore ${keystore} as UID $(id -u): ${keytool_error:-cannot write to ${trust_dir}}; Java uses ${cacerts_path}, without the certificates from /tmp/cert"
       else
-        rc=$?
-        if [ "$rc" -eq 2 ]; then
-          java_keystore=${trust_dir}/java-cacerts
-        else
-          if [ -s "$cacerts_path" ]; then
-            log ERROR "Cannot build the Java keystore ${trust_dir}/java-cacerts; Java uses ${cacerts_path}, without the certificates from /tmp/cert"
-          else
-            log ERROR "Cannot build the Java keystore ${trust_dir}/java-cacerts, and ${cacerts_path} is missing: Java trusts no CA"
-          fi
-        fi
-        [ "$strict" = true ] && exit 1
+        report_ca_problem "Cannot build the Java keystore ${keystore} as UID $(id -u): ${keytool_error:-cannot write to ${trust_dir}}; ${cacerts_path} is missing, so Java trusts no CA"
       fi
     fi
     # The JVM reads the keystore through jssecacerts whenever it exists, so one this start did not build must go
-    [ -n "$java_keystore" ] || rm -f "${trust_dir}/java-cacerts"
+    [ -n "$java_keystore" ] || remove_trust_file "$keystore" "Java, through \$JAVA_HOME/lib/security/jssecacerts,"
 
     # Programs that open JAVA_CERTIFICATE_FILE_LOCATION, or keytool -cacerts, see the same keystore where its directory
     # is writable, as with a volume mounted at /etc/ssl/certs/java
@@ -348,13 +379,17 @@ load_certificates() {
       if [ -n "$java_keystore" ]; then
         write_atomically "$cacerts_path" <"$java_keystore"
       else
-        trust extract --overwrite --format=java-cacerts --filter=ca-anchors --purpose server-auth "${cacerts_path}" &&
-          change_keystore_password "${cacerts_path}" "$keytool_bin"
-      fi || log WARN "Cannot update ${cacerts_path}; programs that read it directly do not trust the certificates from /tmp/cert"
+        replace_file "$cacerts_path" extract_anchor_keystore "$keytool_bin"
+      fi || log WARN "Cannot update ${cacerts_path}; programs that read it directly do not see the CA certificates of this start"
     fi
 
+    if [ "$ca_problems" -gt 0 ] && [[ ${CA_LOAD_STRICT,,} == true ]]; then
+      log ERROR "Stopping: CA_LOAD_STRICT=true and the ERROR lines above report ${ca_problems} problem(s) loading the CA certificates. Fix what they name, or unset CA_LOAD_STRICT to start without them"
+      exit 1
+    fi
     log INFO "Done"
 }
+
 
 create_user() {
     if ! whoami >/dev/null 2>&1; then

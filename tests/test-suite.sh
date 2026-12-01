@@ -19,7 +19,8 @@ export -f fail
 
 
 # # Empty folders mounted for containers running in read-only mode: /tmp, /etc/env, /app/ncdiag and /app/nss,
-# # plus /etc/ssl/certs/java, which charts written for older images mount and which the entrypoint still fills in
+# # plus /etc/ssl/certs/java, which charts written for older images mount and which the entrypoint of the Java images
+# # still fills in
 read_only_params() {
   local fs_mode=${1:-rw}
   [[ "${fs_mode}" == "ro" ]] && echo --read-only \
