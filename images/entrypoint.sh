@@ -90,10 +90,10 @@ is_x509_certificate() {
 
 # Appends each certificate block of the PEM file $1 to three arrays: the block, with CR and surrounding blanks
 # stripped, to the array named $2, its base64 body on one line to the array named $3, and the file name to the array
-# named $4. The blocks are passed in arrays rather than printed, because text printed for the caller has to be split
-# into blocks again, and bash splits a here-string through a temporary file in /tmp, which may be read-only. Returns 10
-# when the file holds no certificate block, 11 when one of its blocks is not a certificate and the others are
-# appended, and 12 when no block of the file is a certificate.
+# named $4. The blocks are passed in arrays rather than printed: text printed for the caller has to be split into
+# blocks again, and bash writes a here-string larger than the pipe buffer to a temporary file in /tmp, which may be
+# read-only. Returns 10 when the file holds no certificate block, 11 when one of its blocks is not a certificate and
+# the others are appended, and 12 when no block of the file is a certificate.
 extract_pem_certificates() {
   local file=$1 line body="" in_block=0 found=0 bad=0
   local -n pem_out=$2 body_out=$3 source_out=$4
@@ -269,7 +269,7 @@ load_certificates() {
     local cacerts_path=${JAVA_CERTIFICATE_FILE_LOCATION:-/etc/ssl/certs/java/cacerts}
     local cert_dirs=() certs=() blocks=() bodies=() block_sources=() ca_problems=0 base="" cert rc line
     local bundle_written=false
-    local keytool_bin="" java_keystore="" keytool_error="" java_trusts_none=false
+    local keytool_bin="" java_keystore="" keytool_error=""
 
     log INFO "Load the CA certificates from /tmp/cert and ${kube_cert_dir}..."
 
@@ -353,11 +353,8 @@ load_certificates() {
       elif keytool_error="" && mkdir -p "$trust_dir" 2>/dev/null &&
           replace_file "$keystore" build_java_keystore "$keytool_bin" blocks bodies block_sources; then
         java_keystore=$keystore
-      elif [ -s "$cacerts_path" ]; then
-        report_ca_problem "Cannot build the Java keystore ${keystore} as UID $(id -u): ${keytool_error:-cannot write to ${trust_dir}}; Java uses ${cacerts_path}, without the certificates from /tmp/cert"
       else
-        report_ca_problem "Cannot build the Java keystore ${keystore} as UID $(id -u): ${keytool_error:-cannot write to ${trust_dir}}; ${cacerts_path} is missing, so Java trusts no CA"
-        java_trusts_none=true
+        report_ca_problem "Cannot build the Java keystore ${keystore} as UID $(id -u): ${keytool_error:-cannot write to ${trust_dir}}; Java does not trust the certificates from /tmp/cert and ${kube_cert_dir}"
       fi
     fi
     # The JVM reads the keystore through jssecacerts whenever it exists, so one this start did not build must go
@@ -371,12 +368,11 @@ load_certificates() {
         write_atomically "$cacerts_path" <"$java_keystore"
       else
         replace_file "$cacerts_path" extract_anchor_keystore "$keytool_bin"
-      fi && rc=0 || rc=$?
-      if [ "$rc" -ne 0 ] && [ -z "$java_keystore" ] && [ ! -s "$cacerts_path" ]; then
-        [ "$java_trusts_none" = true ] || report_ca_problem "Cannot write the Java keystore ${cacerts_path} as UID $(id -u): ${keytool_error:-trust extract failed}; no keystore is left, so Java trusts no CA"
-      elif [ "$rc" -ne 0 ]; then
-        log WARN "Cannot update ${cacerts_path}; programs that read it directly do not see the CA certificates of this start"
-      fi
+      fi || log WARN "Cannot update ${cacerts_path}${keytool_error:+: ${keytool_error}}; programs that read it directly do not see the CA certificates of this start"
+    fi
+    # The JVM reads jssecacerts, and without it cacerts, which the Java images link to JAVA_CERTIFICATE_FILE_LOCATION
+    if [ -n "$keytool_bin" ] && [ -z "$java_keystore" ] && [ ! -e "$keystore" ] && [ ! -s "$cacerts_path" ]; then
+      report_ca_problem "Java has no keystore: ${keystore} was not built and ${cacerts_path} is missing, so Java trusts no CA"
     fi
 
     if [ "$ca_problems" -gt 0 ] && [[ ${CA_LOAD_STRICT,,} == true ]]; then
@@ -387,8 +383,8 @@ load_certificates() {
     [ "$bundle_written" = true ]
 }
 
-# Points SSL_CERT_FILE, when it is empty, and every other exported variable whose value is the system bundle at the
-# trust store /tmp/ca-trust/ca-certificates.crt. SSL_CERT_FILE covers OpenSSL, curl, Go, Python's ssl, and Node.js with
+# Points at the trust store /tmp/ca-trust/ca-certificates.crt every exported variable whose value is the system
+# bundle, and SSL_CERT_FILE when it is empty. SSL_CERT_FILE covers OpenSSL, curl, Go, Python's ssl, and Node.js with
 # NODE_USE_SYSTEM_CA; the other variables are those the image or the deployment points at the system bundle, such as
 # REQUESTS_CA_BUNDLE, AWS_CA_BUNDLE, and PIP_CERT in the Python images. A variable set to another file is kept.
 #

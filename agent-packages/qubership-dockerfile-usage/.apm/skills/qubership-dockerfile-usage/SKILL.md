@@ -67,9 +67,9 @@ legacy variable only when `NC_DIAGNOSTIC_MODE` is empty.
 - **Packages.** The runtime images are minimal on purpose. To add a package the service needs at runtime, switch to
   `USER root`, run `apk add --no-cache` on Alpine or `microdnf install -y` on UBI, and return to `USER 10001:0`.
 - **Writable paths.** Under a read-only root filesystem the service writes only to mounted paths. The deployment mounts
-  the ones the base image needs: `/tmp`, which also holds the CA trust store the entrypoint builds at start, `/etc/env`,
-  `/app/nss`, and `/app/ncdiag`, plus `/var/log` and `/var/cache/nginx/*` on NGINX. Write temporary files to `/tmp`; a
-  service that writes anywhere else needs one more mount.
+  the ones the base image needs: `/tmp`, `/etc/env`, `/app/nss`, and `/app/ncdiag`, plus `/var/log` and
+  `/var/cache/nginx/*` on NGINX. `/tmp` also holds the CA trust store the entrypoint builds at start. Write temporary
+  files to `/tmp`; a service that writes anywhere else needs one more mount.
 
 ## Go service
 

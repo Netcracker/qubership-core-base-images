@@ -76,8 +76,8 @@ cat "$CERTS_DIR/kubernetes-other/ca.crt" >>"$CERTS_DIR/invalid/truncated-and-val
 awk '/END/ { sub(/$/, "=", prev) } NR > 1 { print prev } { prev = $0 } END { print prev }' \
   "$CERTS_DIR/kubernetes-other/ca.crt" >"$CERTS_DIR/invalid/extra-padding.crt"
 chmod go+r "$CERTS_DIR/server/server.key"
-# A bundle larger than the pipe buffer, through which bash passes a here-string without a temporary file in /tmp: the
-# test CA followed by 130 other CAs
+# A bundle of the test CA followed by 130 other CAs. It is larger than the pipe buffer, so bash would pass it as a
+# here-string through a temporary file in /tmp.
 mkdir "$CERTS_DIR/large"
 cp "$CERTS_DIR/kubernetes/ca.crt" "$CERTS_DIR/large/ca.crt"
 for i in $(seq 1 130); do
@@ -292,8 +292,12 @@ mapfile -t read_only_tmp_args < <(k8s_read_only_params --mount=type=volume,dst=/
 for subpath in kubernetes large; do
   mount="type=volume,src=$FIXTURES,volume-subpath=$subpath,dst=/var/run/secrets/kubernetes.io/serviceaccount,readonly"
   echo "Report the CA from the service account directory that cannot be trusted when /tmp is read-only, with the $subpath bundle"
-  expect_start "${read_only_tmp_args[@]}" --user 12345:12345 --mount "$mount" "$IMAGE" sh -c 'echo started'
+  expect_start "${read_only_tmp_args[@]}" --user 12345:12345 --mount "$mount" "$IMAGE" sh -c 'env; echo started'
   expect_log 'Cannot write the trust store to /tmp/ca-trust as UID 12345'
+  # No variable may point at the trust store that this start could not write
+  if grep -q -F '=/tmp/ca-trust/ca-certificates.crt' <<<"$output"; then
+    fail "a variable points at the trust store that was not written:\n$output"
+  fi
   echo "Stop the start when /tmp is read-only with CA_LOAD_STRICT=true, with the $subpath bundle"
   expect_strict_stop 1 "${read_only_tmp_args[@]}" --user 12345:12345 --mount "$mount" "$IMAGE" sh -c 'echo started'
 done
@@ -361,7 +365,7 @@ tmp_volume=$(empty_dir)
 VOLUMES+=("$tmp_volume")
 mapfile -t shared_args < <(k8s_read_only_params "--mount=type=volume,src=$tmp_volume,dst=/tmp,volume-nocopy")
 expect_start "${shared_args[@]}" --user 12345:12345 --mount "$ca_mount" "$IMAGE" sh -c 'echo started'
-echo "Report a trust file that an earlier start of another UID left under /tmp/ca-trust and this start cannot remove"
+echo "Report a file under /tmp/ca-trust that an earlier start of another UID left and this start cannot remove"
 expect_start "${shared_args[@]}" --user 23456:23456 "$IMAGE" sh -c 'echo started'
 expect_log 'Cannot remove /tmp/ca-trust/ca-certificates.crt, left by an earlier start, as UID 23456'
 stale_files=1
@@ -369,7 +373,7 @@ if [[ $client_dir == java-client ]]; then
   expect_log 'Cannot remove /tmp/ca-trust/java-cacerts, left by an earlier start, as UID 23456'
   stale_files=2
 fi
-echo "Stop the start on trust files it cannot remove with CA_LOAD_STRICT=true"
+echo "Stop the start on files under /tmp/ca-trust that it cannot remove with CA_LOAD_STRICT=true"
 expect_strict_stop "$stale_files" "${shared_args[@]}" --user 23456:23456 "$IMAGE" sh -c 'echo started'
 
 if [[ $client_dir == java-client ]]; then
@@ -390,13 +394,22 @@ if [[ $client_dir == java-client ]]; then
   mapfile -t java_dir_args < <(k8s_read_only_params --tmpfs=/tmp "$java_volume:/etc/ssl/certs/java")
   echo "Report a Java keystore at JAVA_CERTIFICATE_FILE_LOCATION that cannot be written when no other keystore exists"
   expect_start "${java_dir_args[@]}" --user 12345:12345 -e CERTIFICATE_FILE_PASSWORD=abc "$IMAGE" sh -c 'echo started'
-  expect_log 'Cannot write the Java keystore /etc/ssl/certs/java/cacerts as UID 12345: keytool error:'
+  expect_log 'Cannot update /etc/ssl/certs/java/cacerts: keytool error:'
+  expect_log 'Java has no keystore: /tmp/ca-trust/java-cacerts was not built and /etc/ssl/certs/java/cacerts is missing'
   echo "Stop the start on a Java keystore that cannot be written with CA_LOAD_STRICT=true"
   expect_strict_stop 1 "${java_dir_args[@]}" --user 12345:12345 -e CERTIFICATE_FILE_PASSWORD=abc "$IMAGE" sh -c 'echo started'
-  echo "Report a Java keystore that can be written neither under /tmp nor at JAVA_CERTIFICATE_FILE_LOCATION once, with a CA mounted"
-  expect_strict_stop 1 "${java_dir_args[@]}" --user 12345:12345 --mount "$ca_mount" -e CERTIFICATE_FILE_PASSWORD=abc "$IMAGE" \
+  echo "Report the failed keystore build and a Java left with no keystore, with a CA mounted"
+  expect_strict_stop 2 "${java_dir_args[@]}" --user 12345:12345 --mount "$ca_mount" -e CERTIFICATE_FILE_PASSWORD=abc "$IMAGE" \
     sh -c 'echo started'
-  expect_log "/etc/ssl/certs/java/cacerts is missing, so Java trusts no CA"
+  expect_log 'Cannot build the Java keystore /tmp/ca-trust/java-cacerts as UID 12345: keytool error:'
+  expect_log 'Java has no keystore: /tmp/ca-trust/java-cacerts was not built and /etc/ssl/certs/java/cacerts is missing'
+
+  java_volume=$(empty_dir)
+  VOLUMES+=("$java_volume")
+  echo "Report a Java left with no keystore without /usr/bin/trust, when a volume hides the keystore of the image"
+  expect_strict_stop 1 --tmpfs /tmp --user 0 --mount "type=volume,src=$java_volume,dst=/etc/ssl/certs/java,volume-nocopy" \
+    --entrypoint bash "$IMAGE" -c 'rm /usr/bin/trust && exec /usr/bin/entrypoint.sh echo started'
+  expect_log 'Java has no keystore'
 fi
 
 invalid_mount="type=volume,src=$FIXTURES,volume-subpath=invalid,dst=/tmp/cert,readonly"
@@ -420,6 +433,12 @@ expect_log 'Skipped /tmp/cert/unreadable.crt: cannot read the file as UID 12345'
 # BusyBox find prints the path bare, and GNU find puts it in quotes.
 expect_log 'Cannot list a certificate directory as UID 12345: find: '
 expect_log '/tmp/cert/hidden'
+
+echo "Stop the start on an image with no CA bundle with CA_LOAD_STRICT=true"
+expect_strict_stop 1 --tmpfs /tmp --user 0 --entrypoint bash "$IMAGE" -c \
+  'rm -f /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/.image-ca-certificates.crt /app/volumes/certs/ca-certificates.crt &&
+   exec /usr/bin/entrypoint.sh echo started'
+expect_log 'No CA bundle found in the image at /etc/ssl/certs/ca-certificates.crt'
 
 if [[ $client_dir == java-client ]]; then
   echo "Import into the Java keystore only the certificates of a mounted bundle that the image bundle lacks"
