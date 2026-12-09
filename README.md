@@ -43,7 +43,7 @@ Python 3.14 and 3.15 images inherit the Qubership UBI core image from the same r
 
 ### 7. Node.js Alpine Images
 
-[Node.js 24](images/node-24-alpine/Dockerfile) and [Node.js 26](images/node-26-alpine/Dockerfile) each have an Alpine image with npm built on the Qubership Alpine core image from the same release. Builds install `nodejs~24` or `nodejs-current~26` with npm from the core image's Alpine repositories. Releases use `qubership-nodejs-base:24-alpine-<version>` and `qubership-nodejs-base:26-alpine-<version>` on GHCR.
+[Node.js 24](images/node-24-alpine/Dockerfile) and [Node.js 26](images/node-26-alpine/Dockerfile) each have an Alpine image with npm built on the Qubership Alpine core image from the same release. Node.js 26 is installed as `nodejs-current~26` with npm from the core image's Alpine repositories. Alpine 3.25 and later no longer package Node.js 24, so the Node.js 24 image copies `node` and npm from the pinned official `node:24.x-alpine3.y` image. That build bundles OpenSSL and full ICU data. Its Alpine suffix must not be newer than the core image's Alpine release, and Renovate does not propose major Node.js updates for this Dockerfile. Releases use `qubership-nodejs-base:24-alpine-<version>` and `qubership-nodejs-base:26-alpine-<version>` on GHCR.
 
 ## Usage
 
@@ -154,7 +154,7 @@ CMD ["node", "app.js"]
 
 The image runs as `appuser` (UID 10001, GID 0) in `/app`. Mount corporate CA certificates under `/tmp/cert` at runtime. The entrypoint adds them to the system trust store before Node.js starts, and `NODE_USE_SYSTEM_CA=1` enables that store for Node.js TLS clients.
 
-Alpine provides English ICU locale data by default. For server-side formatting in other locales, install `icu-data-full` as root in the application image.
+The Node.js 24 image includes full ICU data. The Node.js 26 image uses Alpine's ICU package, which provides English locale data by default. For server-side formatting in other locales, install `icu-data-full` as root in the Node.js 26 application image.
 
 To build both the core image and a Node.js variant from the local checkout, run the following from the repository root.
 
