@@ -16,3 +16,4 @@ if (process.argv[1]) {
 }
 ' "$expected_major"
 docker run --rm "$IMAGE" npm --version
+docker run --rm "$IMAGE" npx --version
