@@ -17,4 +17,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: "cdxgen"
-        uses: netcracker/qubership-workflow-hub/actions/cdxgen@0317cb925ef85996a5db71f1b0f6fa91eb186b2b # main
+        uses: netcracker/qubership-workflow-hub/actions/cdxgen@37c838d0bf307173b95e41a01f02b971708364a0 # main
