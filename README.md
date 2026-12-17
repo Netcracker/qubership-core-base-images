@@ -327,6 +327,7 @@ Test results URL: https://atp3-results-cpcap.atp3prod.managed.netcracker.cloud/r
 - OpenTelemetry instrumentation (nginx-otel native module by nginxinc), linked against the Alpine `grpc` package
 - auth_request, sub filter, stub_status, headers-more
 - Prometheus metrics via [nginx-lua-prometheus](https://github.com/knyar/nginx-lua-prometheus)
+- OpenResty [delayed posted events patch](https://github.com/openresty/openresty/tree/master/patches/nginx) applied to nginx (`images/nginx-alpine/patches/`), so `ngx.sleep(0)` yields without the `ngx.sleep(0) called without delayed events patch` WARN (nginx-lua-prometheus calls it on every scrape). When nginx is updated and the patch no longer applies, the build fails — take the matching version from the OpenResty repository
 
 The image inherits all base Alpine features (certificate management, nss_wrapper, init.d scripts, signal handling, etc.).
 
