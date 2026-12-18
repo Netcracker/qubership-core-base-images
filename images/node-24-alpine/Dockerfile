@@ -3,7 +3,7 @@ ARG BASE_IMAGE
 # Alpine 3.25+ repositories no longer ship Node.js 24, so take the musl build
 # from the official Node.js image. Keep its Alpine suffix equal to (or older
 # than) the core-alpine release so libstdc++ stays compatible.
-FROM node:24.23.0-alpine3.25@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 AS node
+FROM node:24.24.0-alpine3.25@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS node
 
 FROM ${BASE_IMAGE}
 
