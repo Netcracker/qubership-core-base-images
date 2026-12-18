@@ -166,6 +166,7 @@ RUN mkdir -p /etc/nginx/base-image-conf \
     && chown ${UID}:${GID} /etc/nginx/base-image-conf
 
 COPY --chown=${UID}:${GID} images/nginx-alpine/base-image-conf/probes-locations.conf /etc/nginx/base-image-conf/probes-locations.conf
+COPY --chown=${UID}:${GID} images/nginx-alpine/base-image-conf/management-server.conf /etc/nginx/base-image-conf/management-server.conf
 
 RUN rm -rf /etc/nginx/modules \
     && ln -s /usr/lib/nginx/modules /etc/nginx/modules \

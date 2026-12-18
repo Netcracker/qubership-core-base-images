@@ -330,7 +330,24 @@ Test results URL: https://atp3-results-cpcap.atp3prod.managed.netcracker.cloud/r
 
 The image inherits all base Alpine features (certificate management, nss_wrapper, init.d scripts, signal handling, etc.).
 
-Probe snippets are shipped at `/etc/nginx/base-image-conf/probes-locations.conf` (`/probes/live`, `/probes/ready`, `/health`). Include that file from the server block in your `nginx.conf`.
+#### Management port (probes and metrics)
+
+`/etc/nginx/base-image-conf/management-server.conf` defines a separate `server` on port **8081** that serves the health probes (`/probes/live`, `/probes/ready`, `/health`, `/actuator/health`) and Prometheus metrics (`/prometheus`); any other path returns 404. Include it in the `http` block of your `nginx.conf` and keep your application `server` on `8080` free of probes and metrics:
+
+```nginx
+http {
+    server {
+        listen 8080;
+        # application locations only
+    }
+
+    include /etc/nginx/base-image-conf/management-server.conf;
+}
+```
+
+Port 8081 is for in-cluster consumers only. In the Helm chart point the liveness/readiness probes and the Prometheus scrape config (ServiceMonitor, annotations) at port `8081`, expose it in the Kubernetes `Service` under its own port name, and never route it through Ingress / Route / Gateway — otherwise metrics (request URIs with query strings, including OAuth `code`/`session_state`) leak to the outside.
+
+The probe locations alone are also shipped as `/etc/nginx/base-image-conf/probes-locations.conf`. Including it in the application `server` on `8080` is deprecated: it is kept only so that existing configurations still start; move to `management-server.conf`.
 
 #### Monitoring (Prometheus)
 
@@ -346,21 +363,27 @@ http {
         metric_connections = prometheus:gauge("nginx_http_connections", "Number of HTTP connections", {"state"})
     }
 
+        -- optional: called by management-server.conf right before prometheus:collect()
+        function prometheus_before_collect()
+            metric_connections:set(ngx.var.connections_active, {"active"})
+        end
+    }
+
     log_by_lua_block {
         metric_requests:inc(1, {ngx.var.server_name, ngx.var.status})
     }
 
     server {
         listen 8080;
-        location = /prometheus {
-            content_by_lua_block {
-                metric_connections:set(ngx.var.connections_active, {"active"})
-                prometheus:collect()
-            }
-        }
+        # application locations only, no /prometheus here
     }
+
+    # serves /prometheus (and the probes) on port 8081
+    include /etc/nginx/base-image-conf/management-server.conf;
 }
 ```
+
+`/prometheus` in `management-server.conf` calls `collect()` of the global `prometheus` object, so keep that name in `init_worker_by_lua*`; without it the endpoint returns 404. Don't declare your own `location = /prometheus` in the application `server`: it would be reachable through Ingress.
 
 Note: `init_worker_by_lua*` runs in every worker process, so `worker_processes auto;` may noticeably increase memory and CPU usage. Prefer an explicit (small) number of workers.
 
