@@ -37,6 +37,14 @@
     "matchPackageNames" : [ "amazoncorretto" ],
     "matchUpdateTypes" : [ "major" ],
     "enabled" : false
+  }, {
+    "description" : "images/node-24-alpine copies Node.js 24 from the official node image: minor/patch/digest only",
+    "matchManagers" : [ "dockerfile" ],
+    "matchDatasources" : [ "docker" ],
+    "matchPackageNames" : [ "node" ],
+    "matchFileNames" : [ "images/node-24-alpine/**" ],
+    "matchUpdateTypes" : [ "major" ],
+    "enabled" : false
   } ],
   "extends" : [ "github>Netcracker/qubership-core-infra:renovate-core-config" ]
 }
