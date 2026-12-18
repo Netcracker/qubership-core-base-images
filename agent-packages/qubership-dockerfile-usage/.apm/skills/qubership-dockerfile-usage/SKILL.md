@@ -178,5 +178,8 @@ CMD ["nginx", "-g", "daemon off;"]
 - Your `nginx.conf` replaces the stock one, which listens on port `80`. Listen on `8080`, and load the dynamic modules
   you use with `load_module`: `modules/ngx_http_brotli_filter_module.so`, `modules/ngx_http_brotli_static_module.so`,
   `modules/ngx_otel_module.so`.
-- Include `/etc/nginx/base-image-conf/probes-locations.conf` in the `server` block: it serves `/probes/live`,
-  `/probes/ready`, and `/health`.
+- Include `/etc/nginx/base-image-conf/management-server.conf` in the `http` block (not in a `server` block): it
+  adds a server on port `8081` with `/probes/live`, `/probes/ready`, `/health` and `/prometheus`. Point the Kubernetes
+  probes and the Prometheus scrape config at `8081`, and never route that port through Ingress. Keep probes and
+  `/prometheus` out of the application server on `8080`. `/prometheus` uses the global `prometheus` object from your
+  `init_worker_by_lua*` block. Including `probes-locations.conf` in the `8080` server is deprecated.
