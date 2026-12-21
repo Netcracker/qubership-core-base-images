@@ -14,4 +14,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: "Update PR body"
-        uses: netcracker/qubership-workflow-hub/actions/pr-add-messages@0317cb925ef85996a5db71f1b0f6fa91eb186b2b # main
+        uses: netcracker/qubership-workflow-hub/actions/pr-add-messages@ac82ca5ff7e680b784c493a711edfdf5a1ee827e # main
