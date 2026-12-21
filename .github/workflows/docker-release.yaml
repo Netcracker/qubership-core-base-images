@@ -35,7 +35,7 @@ jobs:
     steps:
       - name: Create tag
         if: ${{ !inputs.dry-run }}
-        uses: netcracker/qubership-workflow-hub/actions/tag-action@bea3f70f0a42c5e19af0ab3d5ea2d64b9114730c # v3.1.0
+        uses: netcracker/qubership-workflow-hub/actions/tag-action@2ce06b6025299e677e945f75bd627b13e6b82e49 # v3.2.0
         with:
           ref: main
           tag-name: v${{ github.event.inputs.version }}

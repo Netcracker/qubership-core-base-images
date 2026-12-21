@@ -43,7 +43,7 @@ jobs:
             echo "**Dry-run**: ${{ github.event.inputs.dry-run || 'false' }}"
             echo "**Debug**: ${{ github.event.inputs.debug || 'false' }}"
         - name: Run Container Package Cleanup Action
-          uses: netcracker/qubership-workflow-hub/actions/container-package-cleanup@bea3f70f0a42c5e19af0ab3d5ea2d64b9114730c # v3.1.0
+          uses: netcracker/qubership-workflow-hub/actions/container-package-cleanup@2ce06b6025299e677e945f75bd627b13e6b82e49 # v3.2.0
           with:
             threshold-days: ${{ github.event.inputs.threshold-days || 8 }}
             included-tags: ${{ github.event.inputs.included-tags || '*' }}
