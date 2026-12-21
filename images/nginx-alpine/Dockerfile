@@ -7,7 +7,7 @@ FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c60
 RUN apk add --no-cache \
     build-base linux-headers \
     cmake pkgconfig \
-    git ca-certificates \
+    git ca-certificates patch \
     curl-dev pcre-dev zlib-dev protobuf-dev \
     c-ares-dev re2-dev libstdc++ luajit-dev \
     grpc-dev abseil-cpp-dev
@@ -40,6 +40,13 @@ RUN git clone --depth 1 --branch ${NGINX_VERSION} https://github.com/nginx/nginx
     git clone --depth 1 --branch ${LUA_NGINX_MODULE_VERSION} https://github.com/openresty/lua-nginx-module.git && \
     git clone --depth 1 --recurse-submodules --shallow-submodules --revision ${NGX_BROTLI_COMMIT} https://github.com/google/ngx_brotli.git && \
     git clone --depth 1 --branch ${HEADERS_MORE_VERSION} https://github.com/openresty/headers-more-nginx-module.git
+
+# OpenResty delayed posted events patch: without it lua-nginx-module logs
+# "ngx.sleep(0) called without delayed events patch" WARN on every ngx.sleep(0),
+# which nginx-lua-prometheus calls on every /prometheus scrape
+COPY images/nginx-alpine/patches/nginx-delayed_posted_events.patch /usr/src/
+RUN cd nginx && patch -p1 --forward < /usr/src/nginx-delayed_posted_events.patch && \
+    grep -q HAVE_POSTED_DELAYED_EVENTS_PATCH src/event/ngx_event_posted.h
 
 RUN cd ngx_brotli/deps/brotli && mkdir -p out && cd out && \
     cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_PREFIX=./installed .. && \

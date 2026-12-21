@@ -1,0 +1,110 @@
+OpenResty "delayed posted events" patch for nginx.
+
+Source: https://github.com/openresty/openresty/tree/master/patches/nginx/<version>/nginx-<version>-delayed_posted_events.patch
+(identical content for nginx 1.31.9 and 1.31.11), rebased onto nginx release-1.31.10 so that it applies without fuzz.
+
+lua-nginx-module implements ngx.sleep(0) as a real "yield to the event loop" only when nginx has this patch
+(HAVE_POSTED_DELAYED_EVENTS_PATCH). Without it every ngx.sleep(0) logs
+"ngx.sleep(0) called without delayed events patch, this will hurt performance" at WARN level, and nginx-lua-prometheus
+calls ngx.sleep(0) while collecting metrics, i.e. on every /prometheus scrape.
+
+When nginx is bumped and this patch stops applying, take the matching version from the OpenResty repository.
+
+diff --git a/src/event/ngx_event.c b/src/event/ngx_event.c
+index a531922..6e1cc84 100644
+--- a/src/event/ngx_event.c
++++ b/src/event/ngx_event.c
+@@ -197,6 +197,9 @@ ngx_process_events_and_timers(ngx_cycle_t *cycle)
+     ngx_uint_t  flags;
+     ngx_msec_t  timer, delta;
+ 
++    ngx_queue_t     *q;
++    ngx_event_t     *ev;
++
+     if (ngx_timer_resolution) {
+         timer = NGX_TIMER_INFINITE;
+         flags = 0;
+@@ -216,6 +219,13 @@ ngx_process_events_and_timers(ngx_cycle_t *cycle)
+ #endif
+     }
+ 
++    if (!ngx_queue_empty(&ngx_posted_delayed_events)) {
++        ngx_log_debug0(NGX_LOG_DEBUG_EVENT, cycle->log, 0,
++                       "posted delayed event queue not empty"
++                       " making poll timeout 0");
++        timer = 0;
++    }
++
+     if (ngx_use_accept_mutex) {
+         if (ngx_accept_disabled > 0) {
+             ngx_accept_disabled--;
+@@ -261,6 +271,35 @@ ngx_process_events_and_timers(ngx_cycle_t *cycle)
+     ngx_event_expire_timers();
+ 
+     ngx_event_process_posted(cycle, &ngx_posted_events);
++
++    while (!ngx_queue_empty(&ngx_posted_delayed_events)) {
++        q = ngx_queue_head(&ngx_posted_delayed_events);
++
++        ev = ngx_queue_data(q, ngx_event_t, queue);
++        if (ev->delayed) {
++            /* start of newly inserted nodes */
++            for (/* void */;
++                 q != ngx_queue_sentinel(&ngx_posted_delayed_events);
++                 q = ngx_queue_next(q))
++            {
++                ev = ngx_queue_data(q, ngx_event_t, queue);
++                ev->delayed = 0;
++
++                ngx_log_debug1(NGX_LOG_DEBUG_EVENT, cycle->log, 0,
++                               "skipping delayed posted event %p,"
++                               " till next iteration", ev);
++            }
++
++            break;
++        }
++
++        ngx_log_debug1(NGX_LOG_DEBUG_EVENT, cycle->log, 0,
++                       "delayed posted event %p", ev);
++
++        ngx_delete_posted_event(ev);
++
++        ev->handler(ev);
++    }
+ }
+ 
+ 
+@@ -667,6 +706,7 @@ ngx_event_process_init(ngx_cycle_t *cycle)
+     ngx_queue_init(&ngx_posted_accept_events);
+     ngx_queue_init(&ngx_posted_next_events);
+     ngx_queue_init(&ngx_posted_events);
++    ngx_queue_init(&ngx_posted_delayed_events);
+ 
+     if (ngx_event_timer_init(cycle->log) == NGX_ERROR) {
+         return NGX_ERROR;
+diff --git a/src/event/ngx_event_posted.c b/src/event/ngx_event_posted.c
+index fa575bd..bb42e65 100644
+--- a/src/event/ngx_event_posted.c
++++ b/src/event/ngx_event_posted.c
+@@ -13,6 +13,7 @@
+ ngx_queue_t  ngx_posted_accept_events;
+ ngx_queue_t  ngx_posted_next_events;
+ ngx_queue_t  ngx_posted_events;
++ngx_queue_t  ngx_posted_delayed_events;
+ 
+ 
+ void
+diff --git a/src/event/ngx_event_posted.h b/src/event/ngx_event_posted.h
+index b1a85c4..be061dc 100644
+--- a/src/event/ngx_event_posted.h
++++ b/src/event/ngx_event_posted.h
+@@ -45,6 +45,9 @@ void ngx_event_move_posted_next(ngx_cycle_t *cycle);
+ extern ngx_queue_t  ngx_posted_accept_events;
+ extern ngx_queue_t  ngx_posted_next_events;
+ extern ngx_queue_t  ngx_posted_events;
++extern ngx_queue_t  ngx_posted_delayed_events;
++
++#define HAVE_POSTED_DELAYED_EVENTS_PATCH
+ 
+ 
+ #endif /* _NGX_EVENT_POSTED_H_INCLUDED_ */
