@@ -48,7 +48,7 @@ permissions:
 
 jobs:
   security-scan:
-    uses: netcracker/qubership-workflow-hub/.github/workflows/re-security-scan.yml@4db2f6be38c74391f8206c813febc187f2b7afeb # main
+    uses: netcracker/qubership-workflow-hub/.github/workflows/re-security-scan.yml@00a9adf0116fdb7ff4070b9a711cc58fe1b89a42 # main
     with:
       target: ${{ github.event.inputs.target || 'source' }}
       image: ${{ github.event.inputs.image || '' }}
